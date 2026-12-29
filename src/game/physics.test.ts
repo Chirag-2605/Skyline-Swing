@@ -375,6 +375,9 @@ test('generator prevents consecutive bridges, guarantees bridge escape anchors, 
     assert.ok(bridges.length <= 1, `Chunk ${i} spawned multiple bridges`);
     assert.ok(!(bridges.length > 0 && wires.length > 0), `Chunk ${i} mixed bridge and wire together`);
     assert.ok(!(chunkPortals.length > 0 && (bridges.length > 0 || wires.length > 0)), `Chunk ${i} mixed portal with bridge/wire`);
+    if (chunkPortals.length > 0) {
+      assert.ok(i >= 14, `Portal wall spawned too early at chunk ${i} (${i * WORLD.CHUNK_LENGTH}m)`);
+    }
     portals += chunkPortals.length;
     for (const p of chunkPortals) {
       assert.ok(p.portalHole && p.portalHole.halfW >= 5 && p.portalHole.halfH >= 4.5, 'Portal must define generous pass-through hole');

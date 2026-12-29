@@ -95,6 +95,53 @@ const _raycaster = new THREE.Raycaster();
 const _ndc = new THREE.Vector2();
 const _aimPlane = new THREE.Plane(new THREE.Vector3(0, 0, 1), 0);
 
+// Pre-allocated day/night palette & scratch colors (zero GC per frame)
+const _skyDayTop = new THREE.Color(0x2f74c9);
+const _skyEveTop = new THREE.Color(0x3b3f7d);
+const _skyNitTop = new THREE.Color(0x0c1633);
+const _skyDayMid = new THREE.Color(0x74b2e8);
+const _skyEveMid = new THREE.Color(0xb8667e);
+const _skyNitMid = new THREE.Color(0x182850);
+const _skyDayHor = new THREE.Color(0xf6d8b4);
+const _skyEveHor = new THREE.Color(0xff9b62);
+const _skyNitHor = new THREE.Color(0x283c6b);
+const _fogDayCol = new THREE.Color(0xd7d8dc);
+const _fogEveCol = new THREE.Color(0xc48272);
+const _fogNitCol = new THREE.Color(0x182647);
+const _hemiDaySky = new THREE.Color(0xaad2ff);
+const _hemiEveSky = new THREE.Color(0xf4a582);
+const _hemiNitSky = new THREE.Color(0x3a5896);
+const _hemiDayGnd = new THREE.Color(0x70635a);
+const _hemiEveGnd = new THREE.Color(0x3f2e3c);
+const _hemiNitGnd = new THREE.Color(0x161d30);
+const _keyDayCol = new THREE.Color(0xffd29b);
+const _keyEveCol = new THREE.Color(0xff8e53);
+const _keyNitCol = new THREE.Color(0x8cb8ff);
+const _cloudEveCol = new THREE.Color(0xf9a585);
+const _cloudNitCol = new THREE.Color(0x213154);
+const _skylineEveCol = new THREE.Color(0x6b4f6b);
+const _skylineNitCol = new THREE.Color(0x111c36);
+const _colA = new THREE.Color();
+const _colB = new THREE.Color();
+const _colC = new THREE.Color();
+
+function disposeObjectResources(root: THREE.Object3D): void {
+  root.traverse((obj) => {
+    if (obj instanceof THREE.Mesh) {
+      if (obj.geometry && !obj.geometry.userData.sharedResource) {
+        obj.geometry.dispose();
+      }
+      if (Array.isArray(obj.material)) {
+        for (const m of obj.material) {
+          if (m && !m.userData.sharedResource) m.dispose();
+        }
+      } else if (obj.material && !obj.material.userData.sharedResource) {
+        obj.material.dispose();
+      }
+    }
+  });
+}
+
 function detectSoftwareGl(): boolean {
   try {
     const gl = document.createElement('canvas').getContext('webgl2');
@@ -168,6 +215,17 @@ export class GameEngine {
   private buildingMaterials: THREE.MeshStandardMaterial[] = [];
   private roofMat!: THREE.MeshStandardMaterial;
   private darkTrimMat!: THREE.MeshStandardMaterial;
+  private roadMat!: THREE.MeshStandardMaterial;
+  private beaconMat!: THREE.MeshBasicMaterial;
+  private sharedRoadGeo!: THREE.PlaneGeometry;
+  private sharedLampPoleGeo!: THREE.CylinderGeometry;
+  private sharedLampBulbGeo!: THREE.BoxGeometry;
+  private sharedLampPoolGeo!: THREE.PlaneGeometry;
+  private sharedTrafficMastGeo!: THREE.CylinderGeometry;
+  private sharedTrafficArmGeo!: THREE.BoxGeometry;
+  private sharedTrafficHousingGeo!: THREE.BoxGeometry;
+  private sharedTrafficLensGeo!: THREE.CircleGeometry;
+  private sharedBeaconGeo!: THREE.SphereGeometry;
 
   // Pooled particle system
   private readonly MAX_PARTICLES = 160;
@@ -218,6 +276,7 @@ export class GameEngine {
   private mouseDown = false;
   private pointerAimWorld: THREE.Vector3 | null = null;
   private touchActive = false;
+  private touchPointerId: number | null = null;
   private touchStartX = 0;
   private touchStartY = 0;
   private touchSteerX = 0;
@@ -231,10 +290,15 @@ export class GameEngine {
   private camFov = 64;
   private swingCamBlend = 0;
 
-  // Loop management
+  // Loop & adaptive mobile quality management (visual only — never affects physics)
   private frameId = 0;
   private lastFrameTs = 0;
   private disposed = false;
+  private isHidden = false;
+  private smoothedFps = 60;
+  private lowFpsTimer = 0;
+  private highFpsTimer = 0;
+  private qualityTier: 'high' | 'balanced' | 'low' = 'high';
   private resizeObserver: ResizeObserver | null = null;
   private boundCleanup: Array<() => void> = [];
 
@@ -310,6 +374,7 @@ export class GameEngine {
     this.renderer.domElement.style.display = 'block';
     this.renderer.domElement.style.width = '100%';
     this.renderer.domElement.style.height = '100%';
+    this.renderer.domElement.style.touchAction = 'none';
     this.renderer.domElement.setAttribute('data-testid', 'game-canvas');
 
     this.container.appendChild(this.renderer.domElement);
@@ -422,6 +487,43 @@ export class GameEngine {
       roughness: 0.52,
       metalness: 0.18,
     });
+    this.roadMat = new THREE.MeshStandardMaterial({
+      map: this.textures.road,
+      color: 0xffffff,
+      roughness: 0.88,
+      metalness: 0.06,
+    });
+    this.beaconMat = new THREE.MeshBasicMaterial({ color: 0xef4444 });
+
+    // Shared chunk geometries & materials flagged so chunk eviction never disposes them
+    const markShared = <T extends THREE.BufferGeometry | THREE.Material>(obj: T): T => {
+      obj.userData.sharedResource = true;
+      return obj;
+    };
+    this.buildingMaterials.forEach(markShared);
+    [
+      this.lampBulbMat,
+      this.lampPoolMat,
+      this.trafficRedMat,
+      this.trafficYellowMat,
+      this.trafficGreenMat,
+      this.roofMat,
+      this.darkTrimMat,
+      this.hazardMat,
+      this.roadMat,
+      this.beaconMat,
+    ].forEach(markShared);
+    this.sharedRoadGeo = markShared(
+      new THREE.PlaneGeometry(WORLD.CANYON_HALF_WIDTH * 2 + 6, WORLD.CHUNK_LENGTH),
+    );
+    this.sharedLampPoleGeo = markShared(new THREE.CylinderGeometry(0.12, 0.16, 6.4, 6));
+    this.sharedLampBulbGeo = markShared(new THREE.BoxGeometry(0.95, 0.28, 0.48));
+    this.sharedLampPoolGeo = markShared(new THREE.PlaneGeometry(8.5, 8.5));
+    this.sharedTrafficMastGeo = markShared(new THREE.CylinderGeometry(0.16, 0.2, 7.2, 6));
+    this.sharedTrafficArmGeo = markShared(new THREE.BoxGeometry(4.2, 0.24, 0.24));
+    this.sharedTrafficHousingGeo = markShared(new THREE.BoxGeometry(0.7, 1.85, 0.52));
+    this.sharedTrafficLensGeo = markShared(new THREE.CircleGeometry(0.22, 8));
+    this.sharedBeaconGeo = markShared(new THREE.SphereGeometry(0.45, 6, 6));
 
     // Hero composite rig
     this.hero = createHeroModel();
@@ -884,6 +986,8 @@ export class GameEngine {
       if (this.gameState !== 'playing' || this.player.isFalling) return;
 
       if (e.pointerType === 'touch') {
+        if (this.touchPointerId !== null) return;
+        this.touchPointerId = e.pointerId;
         this.touchActive = true;
         this.touchStartX = e.clientX;
         this.touchStartY = e.clientY;
@@ -906,7 +1010,7 @@ export class GameEngine {
 
     const onPointerMove = (e: PointerEvent) => {
       if (this.gameState !== 'playing') return;
-      if (e.pointerType === 'touch' && this.touchActive) {
+      if (e.pointerType === 'touch' && this.touchActive && e.pointerId === this.touchPointerId) {
         const dx = e.clientX - this.touchStartX;
         const dy = this.touchStartY - e.clientY;
         const sens = this.settings.sensitivity;
@@ -921,6 +1025,8 @@ export class GameEngine {
 
     const onPointerUp = (e: PointerEvent) => {
       if (e.pointerType === 'touch') {
+        if (this.touchPointerId !== e.pointerId) return;
+        this.touchPointerId = null;
         this.touchActive = false;
         this.touchSteerX = 0;
         this.touchSteerY = 0;
@@ -942,13 +1048,28 @@ export class GameEngine {
     const clearHeld = () => {
       this.keys.clear();
       this.mouseDown = false;
+      this.touchPointerId = null;
       this.touchActive = false;
       this.touchSteerX = 0;
       this.touchSteerY = 0;
     };
 
     const onVisibility = () => {
-      if (document.hidden) clearHeld();
+      this.isHidden = document.hidden;
+      if (document.hidden) {
+        clearHeld();
+        cancelAnimationFrame(this.frameId);
+        window.clearTimeout(this.frameId);
+        if (this.gameState === 'playing') {
+          this.pause();
+        } else {
+          this.sound.updateWind(0, false, false);
+          this.sound.stopMusic();
+        }
+      } else {
+        this.lastFrameTs = performance.now();
+        this.scheduleNextFrame();
+      }
     };
 
     window.addEventListener('keydown', onKeyDown, { passive: false });
@@ -958,6 +1079,7 @@ export class GameEngine {
     this.renderer.domElement.addEventListener('pointerdown', onPointerDown);
     window.addEventListener('pointermove', onPointerMove);
     window.addEventListener('pointerup', onPointerUp);
+    window.addEventListener('pointercancel', onPointerUp);
     this.renderer.domElement.addEventListener('contextmenu', onContextMenu);
 
     this.boundCleanup.push(() => {
@@ -968,6 +1090,7 @@ export class GameEngine {
       this.renderer.domElement.removeEventListener('pointerdown', onPointerDown);
       window.removeEventListener('pointermove', onPointerMove);
       window.removeEventListener('pointerup', onPointerUp);
+      window.removeEventListener('pointercancel', onPointerUp);
       this.renderer.domElement.removeEventListener('contextmenu', onContextMenu);
     });
   }
@@ -1065,6 +1188,7 @@ export class GameEngine {
   private clearChunks(): void {
     this.chunks.forEach((cv) => {
       this.scene.remove(cv.group);
+      disposeObjectResources(cv.group);
     });
     this.chunks.clear();
   }
@@ -1073,6 +1197,8 @@ export class GameEngine {
     for (const m of this.missiles) {
       this.scene.remove(m.mesh);
       this.scene.remove(m.markerMesh);
+      disposeObjectResources(m.mesh);
+      disposeObjectResources(m.markerMesh);
     }
     this.missiles = [];
   }
@@ -1136,16 +1262,8 @@ export class GameEngine {
     const coinMeshes = new Map<number, THREE.Object3D>();
     const powerUpMeshes = new Map<number, THREE.Group>();
 
-    // Road deck + sidewalks
-    const roadMesh = new THREE.Mesh(
-      new THREE.PlaneGeometry(WORLD.CANYON_HALF_WIDTH * 2 + 6, WORLD.CHUNK_LENGTH),
-      new THREE.MeshStandardMaterial({
-        map: this.textures.road,
-        color: 0xffffff,
-        roughness: 0.88,
-        metalness: 0.06,
-      }),
-    );
+    // Road deck + sidewalks (shared geometry & material)
+    const roadMesh = new THREE.Mesh(this.sharedRoadGeo, this.roadMat);
     roadMesh.rotation.x = -Math.PI / 2;
     roadMesh.position.set(0, 0, data.zStart - WORLD.CHUNK_LENGTH * 0.5);
     roadMesh.receiveShadow = true;
@@ -1155,13 +1273,13 @@ export class GameEngine {
     for (let lz = 0; lz < 3; lz++) {
       const pz = data.zStart - 10 - lz * 22;
       for (const s of [-1, 1]) {
-        const pole = new THREE.Mesh(new THREE.CylinderGeometry(0.12, 0.16, 6.4, 6), this.darkTrimMat);
+        const pole = new THREE.Mesh(this.sharedLampPoleGeo, this.darkTrimMat);
         pole.position.set(s * 17.5, 3.2, pz);
         group.add(pole);
-        const bulb = new THREE.Mesh(new THREE.BoxGeometry(0.95, 0.28, 0.48), this.lampBulbMat);
+        const bulb = new THREE.Mesh(this.sharedLampBulbGeo, this.lampBulbMat);
         bulb.position.set(s * 16.9, 6.3, pz);
         group.add(bulb);
-        const pool = new THREE.Mesh(new THREE.PlaneGeometry(8.5, 8.5), this.lampPoolMat);
+        const pool = new THREE.Mesh(this.sharedLampPoolGeo, this.lampPoolMat);
         pool.rotation.x = -Math.PI / 2;
         pool.position.set(s * 15.8, 0.06, pz);
         group.add(pool);
@@ -1171,20 +1289,20 @@ export class GameEngine {
     // Traffic light signal masts near each crosswalk
     const tz = data.zStart - 5.5;
     for (const s of [-1, 1]) {
-      const mast = new THREE.Mesh(new THREE.CylinderGeometry(0.16, 0.2, 7.2, 6), this.darkTrimMat);
+      const mast = new THREE.Mesh(this.sharedTrafficMastGeo, this.darkTrimMat);
       mast.position.set(s * 16.8, 3.6, tz);
       group.add(mast);
-      const arm = new THREE.Mesh(new THREE.BoxGeometry(4.2, 0.24, 0.24), this.darkTrimMat);
+      const arm = new THREE.Mesh(this.sharedTrafficArmGeo, this.darkTrimMat);
       arm.position.set(s * 14.8, 6.9, tz);
       group.add(arm);
-      const housing = new THREE.Mesh(new THREE.BoxGeometry(0.7, 1.85, 0.52), this.darkTrimMat);
+      const housing = new THREE.Mesh(this.sharedTrafficHousingGeo, this.darkTrimMat);
       housing.position.set(s * 13.0, 6.5, tz);
       group.add(housing);
-      const red = new THREE.Mesh(new THREE.CircleGeometry(0.22, 10), this.trafficRedMat);
+      const red = new THREE.Mesh(this.sharedTrafficLensGeo, this.trafficRedMat);
       red.position.set(s * 13.0, 7.02, tz + 0.28);
-      const yel = new THREE.Mesh(new THREE.CircleGeometry(0.22, 10), this.trafficYellowMat);
+      const yel = new THREE.Mesh(this.sharedTrafficLensGeo, this.trafficYellowMat);
       yel.position.set(s * 13.0, 6.5, tz + 0.28);
-      const grn = new THREE.Mesh(new THREE.CircleGeometry(0.22, 10), this.trafficGreenMat);
+      const grn = new THREE.Mesh(this.sharedTrafficLensGeo, this.trafficGreenMat);
       grn.position.set(s * 13.0, 5.98, tz + 0.28);
       group.add(red, yel, grn);
     }
@@ -1225,10 +1343,7 @@ export class GameEngine {
         const spire = new THREE.Mesh(new THREE.CylinderGeometry(0.12, 0.55, 18, 6), this.darkTrimMat);
         spire.position.set(b.x, b.height + 9.5, b.z);
         group.add(spire);
-        const beacon = new THREE.Mesh(
-          new THREE.SphereGeometry(0.45, 8, 8),
-          new THREE.MeshBasicMaterial({ color: 0xef4444 }),
-        );
+        const beacon = new THREE.Mesh(this.sharedBeaconGeo, this.beaconMat);
         beacon.position.set(b.x, b.height + 18.6, b.z);
         group.add(beacon);
       }
@@ -1301,6 +1416,7 @@ export class GameEngine {
     this.chunks.forEach((cv, key) => {
       if (key < minKeep) {
         this.scene.remove(cv.group);
+        disposeObjectResources(cv.group);
         this.chunks.delete(key);
       }
     });
@@ -1787,6 +1903,8 @@ export class GameEngine {
       if (dist < 1.95) {
         this.scene.remove(m.mesh);
         this.scene.remove(m.markerMesh);
+        disposeObjectResources(m.mesh);
+        disposeObjectResources(m.markerMesh);
         this.missiles.splice(i, 1);
         if (this.activePowerUps.has('speed')) {
           this.showCallout('Missile Deflected', '+250', 'gold');
@@ -1810,6 +1928,8 @@ export class GameEngine {
       if (m.life <= 0 || m.pos.z < this.player.pos.z - 90) {
         this.scene.remove(m.mesh);
         this.scene.remove(m.markerMesh);
+        disposeObjectResources(m.mesh);
+        disposeObjectResources(m.markerMesh);
         this.missiles.splice(i, 1);
       }
     }
@@ -1818,34 +1938,19 @@ export class GameEngine {
   private applyDayNightLighting(): void {
     const dn = computeDayNightState(this.dayCyclePhase);
 
-    // Sky gradient palette blend (Crisp Azure Day -> Warm Coral Sunset -> Rich Luminous Indigo Night)
-    const dayTop = new THREE.Color(0x2f74c9);
-    const eveTop = new THREE.Color(0x3b3f7d);
-    const nitTop = new THREE.Color(0x0c1633);
+    // Sky gradient palette blend (zero allocations per frame)
+    _colA.copy(_skyDayTop).lerp(_skyEveTop, dn.eveningFactor).lerp(_skyNitTop, dn.nightFactor);
+    _colB.copy(_skyDayMid).lerp(_skyEveMid, dn.eveningFactor).lerp(_skyNitMid, dn.nightFactor);
+    _colC.copy(_skyDayHor).lerp(_skyEveHor, dn.eveningFactor).lerp(_skyNitHor, dn.nightFactor);
 
-    const dayMid = new THREE.Color(0x74b2e8);
-    const eveMid = new THREE.Color(0xb8667e);
-    const nitMid = new THREE.Color(0x182850);
-
-    const dayHor = new THREE.Color(0xf6d8b4);
-    const eveHor = new THREE.Color(0xff9b62);
-    const nitHor = new THREE.Color(0x283c6b);
-
-    const cTop = dayTop.clone().lerp(eveTop, dn.eveningFactor).lerp(nitTop, dn.nightFactor);
-    const cMid = dayMid.clone().lerp(eveMid, dn.eveningFactor).lerp(nitMid, dn.nightFactor);
-    const cHor = dayHor.clone().lerp(eveHor, dn.eveningFactor).lerp(nitHor, dn.nightFactor);
-
-    this.skyMat.uniforms.uTopColor.value.copy(cTop);
-    this.skyMat.uniforms.uMidColor.value.copy(cMid);
-    this.skyMat.uniforms.uHorizonColor.value.copy(cHor);
+    this.skyMat.uniforms.uTopColor.value.copy(_colA);
+    this.skyMat.uniforms.uMidColor.value.copy(_colB);
+    this.skyMat.uniforms.uHorizonColor.value.copy(_colC);
 
     // Match background & distance fog to horizon seamlessly
-    const fogDay = new THREE.Color(0xd7d8dc);
-    const fogEve = new THREE.Color(0xc48272);
-    const fogNit = new THREE.Color(0x182647);
-    const fogCol = fogDay.lerp(fogEve, dn.eveningFactor).lerp(fogNit, dn.nightFactor);
-    (this.scene.background as THREE.Color).copy(fogCol);
-    (this.scene.fog as THREE.FogExp2).color.copy(fogCol);
+    _colA.copy(_fogDayCol).lerp(_fogEveCol, dn.eveningFactor).lerp(_fogNitCol, dn.nightFactor);
+    (this.scene.background as THREE.Color).copy(_colA);
+    (this.scene.fog as THREE.FogExp2).color.copy(_colA);
     (this.scene.fog as THREE.FogExp2).density = 0.0044 + dn.nightFactor * 0.0007;
 
     // Orbiting Sun and Moon framed cleanly inside the skyscraper canyon corridor
@@ -1872,20 +1977,14 @@ export class GameEngine {
     this.scene.environmentIntensity = 1.0 - dn.eveningFactor * 0.36 - dn.nightFactor * 0.72;
 
     // Light rig colors & intensities (warm golden key by day, coral sunset, cool silver moonlight at night)
-    const hemiSky = new THREE.Color(0xaad2ff)
-      .lerp(new THREE.Color(0xf4a582), dn.eveningFactor * 0.75)
-      .lerp(new THREE.Color(0x3a5896), dn.nightFactor);
-    const hemiGnd = new THREE.Color(0x70635a)
-      .lerp(new THREE.Color(0x3f2e3c), dn.eveningFactor * 0.5)
-      .lerp(new THREE.Color(0x161d30), dn.nightFactor);
-    this.hemiLight.color.copy(hemiSky);
-    this.hemiLight.groundColor.copy(hemiGnd);
+    _colA.copy(_hemiDaySky).lerp(_hemiEveSky, dn.eveningFactor * 0.75).lerp(_hemiNitSky, dn.nightFactor);
+    _colB.copy(_hemiDayGnd).lerp(_hemiEveGnd, dn.eveningFactor * 0.5).lerp(_hemiNitGnd, dn.nightFactor);
+    this.hemiLight.color.copy(_colA);
+    this.hemiLight.groundColor.copy(_colB);
     this.hemiLight.intensity = 0.85 - dn.eveningFactor * 0.22 - dn.nightFactor * 0.52;
 
-    const keyCol = new THREE.Color(0xffd29b)
-      .lerp(new THREE.Color(0xff8e53), dn.eveningFactor)
-      .lerp(new THREE.Color(0x8cb8ff), dn.nightFactor);
-    this.sunLight.color.copy(keyCol);
+    _colA.copy(_keyDayCol).lerp(_keyEveCol, dn.eveningFactor).lerp(_keyNitCol, dn.nightFactor);
+    this.sunLight.color.copy(_colA);
     this.sunLight.intensity = 1.85 - dn.eveningFactor * 0.55 - dn.nightFactor * 1.25;
 
     this.rimLight.intensity = 0.52 - dn.nightFactor * 0.2;
@@ -1894,15 +1993,15 @@ export class GameEngine {
     // Clouds & distant skyline silhouettes react to sky tint
     this.cloudMat.color
       .setHex(0xfff5eb)
-      .lerp(new THREE.Color(0xf9a585), dn.eveningFactor * 0.85)
-      .lerp(new THREE.Color(0x213154), dn.nightFactor);
+      .lerp(_cloudEveCol, dn.eveningFactor * 0.85)
+      .lerp(_cloudNitCol, dn.nightFactor);
     for (let i = 0; i < this.cloudItems.length; i++) {
       this.cloudItems[i].mat.color.copy(this.cloudMat.color);
     }
     this.skylineMat.color
       .setHex(0x8ea4bd)
-      .lerp(new THREE.Color(0x6b4f6b), dn.eveningFactor * 0.75)
-      .lerp(new THREE.Color(0x111c36), dn.nightFactor);
+      .lerp(_skylineEveCol, dn.eveningFactor * 0.75)
+      .lerp(_skylineNitCol, dn.nightFactor);
 
     // Light up skyscraper yellow windows & streetlamps at dusk/night!
     for (let i = 0; i < this.buildingMaterials.length; i++) {
@@ -2424,8 +2523,52 @@ export class GameEngine {
     this.frameId = window.setTimeout(poll, 5);
   }
 
+  private getEffectivePixelRatio(): number {
+    if (this.isSoftwareGl) return 1;
+    const dpr = window.devicePixelRatio || 1;
+    if (this.qualityTier === 'low') return Math.min(dpr, 1.25);
+    if (this.qualityTier === 'balanced') return Math.min(dpr, 1.5);
+    return Math.min(dpr, 2);
+  }
+
+  private applyQualityTier(tier: 'high' | 'balanced' | 'low'): void {
+    if (this.qualityTier === tier) return;
+    this.qualityTier = tier;
+    this.renderer.setPixelRatio(this.getEffectivePixelRatio());
+    const useShadows = !this.isSoftwareGl && tier !== 'low';
+    this.renderer.shadowMap.enabled = useShadows;
+    this.sunLight.castShadow = useShadows;
+  }
+
+  private updateAdaptiveQuality(rawDt: number): void {
+    if (this.isSoftwareGl || this.gameState !== 'playing' || rawDt <= 0 || rawDt > 0.25) return;
+    const instFps = Math.min(120, 1 / rawDt);
+    this.smoothedFps += (instFps - this.smoothedFps) * 0.08;
+
+    if (this.smoothedFps < 44) {
+      this.lowFpsTimer += rawDt;
+      this.highFpsTimer = 0;
+      if (this.lowFpsTimer > 1.8) {
+        this.lowFpsTimer = 0;
+        if (this.qualityTier === 'high') this.applyQualityTier('balanced');
+        else if (this.qualityTier === 'balanced') this.applyQualityTier('low');
+      }
+    } else if (this.smoothedFps > 57) {
+      this.highFpsTimer += rawDt;
+      this.lowFpsTimer = 0;
+      if (this.highFpsTimer > 6.0) {
+        this.highFpsTimer = 0;
+        if (this.qualityTier === 'low') this.applyQualityTier('balanced');
+        else if (this.qualityTier === 'balanced') this.applyQualityTier('high');
+      }
+    } else {
+      this.lowFpsTimer = Math.max(0, this.lowFpsTimer - rawDt * 0.5);
+      this.highFpsTimer = Math.max(0, this.highFpsTimer - rawDt * 0.5);
+    }
+  }
+
   private scheduleNextFrame(): void {
-    if (this.disposed) return;
+    if (this.disposed || this.isHidden) return;
     if (this.isSoftwareGl) {
       this.afterDraw(() => this.tick());
     } else {
@@ -2434,12 +2577,13 @@ export class GameEngine {
   }
 
   private tick(): void {
-    if (this.disposed) return;
+    if (this.disposed || this.isHidden) return;
     const now = performance.now();
-    const dt = (now - this.lastFrameTs) / 1000;
+    const rawDt = (now - this.lastFrameTs) / 1000;
     this.lastFrameTs = now;
 
-    this.updateSimulation(dt);
+    this.updateAdaptiveQuality(rawDt);
+    this.updateSimulation(rawDt);
     this.renderer.render(this.scene, this.camera);
     this.pushHud(false);
 
@@ -2454,9 +2598,7 @@ export class GameEngine {
     this.camera.aspect = w / h;
     this.camera.updateProjectionMatrix();
     this.renderer.setSize(w, h);
-    this.renderer.setPixelRatio(
-      this.isSoftwareGl ? 1 : Math.min(window.devicePixelRatio || 1, 2),
-    );
+    this.renderer.setPixelRatio(this.getEffectivePixelRatio());
   }
 
   // Public API for React UI shell
@@ -2549,11 +2691,40 @@ export class GameEngine {
     this.textures.dispose();
     this.scene.traverse((obj) => {
       if (obj instanceof THREE.Mesh) {
-        obj.geometry?.dispose();
-        if (Array.isArray(obj.material)) obj.material.forEach((m) => m.dispose());
-        else obj.material?.dispose();
+        if (obj.geometry && !obj.geometry.userData.sharedResource) obj.geometry.dispose();
+        if (Array.isArray(obj.material)) {
+          obj.material.forEach((m) => {
+            if (m && !m.userData.sharedResource) m.dispose();
+          });
+        } else if (obj.material && !obj.material.userData.sharedResource) {
+          obj.material.dispose();
+        }
       }
     });
+    [
+      this.sharedRoadGeo,
+      this.sharedLampPoleGeo,
+      this.sharedLampBulbGeo,
+      this.sharedLampPoolGeo,
+      this.sharedTrafficMastGeo,
+      this.sharedTrafficArmGeo,
+      this.sharedTrafficHousingGeo,
+      this.sharedTrafficLensGeo,
+      this.sharedBeaconGeo,
+    ].forEach((g) => g?.dispose());
+    [
+      ...this.buildingMaterials,
+      this.lampBulbMat,
+      this.lampPoolMat,
+      this.trafficRedMat,
+      this.trafficYellowMat,
+      this.trafficGreenMat,
+      this.roofMat,
+      this.darkTrimMat,
+      this.hazardMat,
+      this.roadMat,
+      this.beaconMat,
+    ].forEach((m) => m?.dispose());
     this.renderer.dispose();
     if (this.renderer.domElement.parentElement === this.container) {
       this.container.removeChild(this.renderer.domElement);

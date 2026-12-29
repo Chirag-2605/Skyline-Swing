@@ -824,27 +824,44 @@ export function createMissileMesh(): THREE.Group {
   return g;
 }
 
+let _coinFaceGeo: THREE.CylinderGeometry | null = null;
+let _coinRimGeo: THREE.TorusGeometry | null = null;
+let _coinFaceMat: THREE.MeshStandardMaterial | null = null;
+let _coinRimMat: THREE.MeshStandardMaterial | null = null;
+
 export function createCoinMesh(): THREE.Group {
+  if (!_coinFaceGeo) {
+    _coinFaceGeo = new THREE.CylinderGeometry(0.62, 0.62, 0.16, 14);
+    _coinFaceGeo.rotateX(Math.PI / 2);
+    _coinFaceGeo.userData.sharedResource = true;
+  }
+  if (!_coinRimGeo) {
+    _coinRimGeo = new THREE.TorusGeometry(0.66, 0.11, 6, 16);
+    _coinRimGeo.userData.sharedResource = true;
+  }
+  if (!_coinFaceMat) {
+    _coinFaceMat = new THREE.MeshStandardMaterial({
+      color: 0xfde047,
+      emissive: 0xd97706,
+      emissiveIntensity: 0.28,
+      roughness: 0.22,
+      metalness: 0.9,
+    });
+    _coinFaceMat.userData.sharedResource = true;
+  }
+  if (!_coinRimMat) {
+    _coinRimMat = new THREE.MeshStandardMaterial({
+      color: 0xd97706,
+      emissive: 0x92400e,
+      emissiveIntensity: 0.18,
+      roughness: 0.28,
+      metalness: 0.95,
+    });
+    _coinRimMat.userData.sharedResource = true;
+  }
   const g = new THREE.Group();
-  const faceGeo = new THREE.CylinderGeometry(0.62, 0.62, 0.16, 16);
-  faceGeo.rotateX(Math.PI / 2);
-  const faceMat = new THREE.MeshStandardMaterial({
-    color: 0xfde047,
-    emissive: 0xd97706,
-    emissiveIntensity: 0.28,
-    roughness: 0.22,
-    metalness: 0.9,
-  });
-  const rimGeo = new THREE.TorusGeometry(0.66, 0.11, 8, 20);
-  const rimMat = new THREE.MeshStandardMaterial({
-    color: 0xd97706,
-    emissive: 0x92400e,
-    emissiveIntensity: 0.18,
-    roughness: 0.28,
-    metalness: 0.95,
-  });
-  g.add(new THREE.Mesh(faceGeo, faceMat));
-  g.add(new THREE.Mesh(rimGeo, rimMat));
+  g.add(new THREE.Mesh(_coinFaceGeo, _coinFaceMat));
+  g.add(new THREE.Mesh(_coinRimGeo, _coinRimMat));
   return g;
 }
 

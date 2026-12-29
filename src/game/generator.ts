@@ -252,12 +252,12 @@ export function generateChunk(
         !spawnedPortalInChunk &&
         !spawnedBridgeInChunk &&
         !spawnedWireInChunk &&
-        index >= 4 &&
-        gen.chunksSincePortal >= 2;
+        index >= 14 &&
+        gen.chunksSincePortal >= 4;
 
       const basePool: ObstacleKind[] =
         index < 6
-          ? ['crane', 'gantry', 'billboard', ...(allowPortal ? (['portal'] as const) : [])]
+          ? ['crane', 'gantry', 'billboard']
           : [
               'crane',
               'drone',
