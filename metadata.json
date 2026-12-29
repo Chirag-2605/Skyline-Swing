@@ -1,0 +1,6 @@
+{
+  "name": "Skyline Swing",
+  "description": "A fast-paced 3D web-swinging endless runner through a golden-hour metropolis with pendulum physics, drones, chasing missiles, and power-ups.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

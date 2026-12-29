@@ -1,0 +1,415 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import {
+  attachWeb,
+  calculateRunScore,
+  checkObstacleProximity,
+  computeDayNightState,
+  computeDifficulty,
+  findBestAnchor,
+  getCoinProximityParams,
+  releaseWeb,
+  stepPlayerPhysics,
+  vecDist,
+} from './physics';
+import { createGeneratorState, generateChunk, SeededRng } from './generator';
+import { AnchorData, ObstacleBox, PlayerPhysicsState, WORLD } from './types';
+
+function makePlayer(overrides: Partial<PlayerPhysicsState> = {}): PlayerPhysicsState {
+  return {
+    pos: { x: 0, y: 16, z: 0 },
+    vel: { x: 4, y: 0, z: -26 },
+    isSwinging: false,
+    anchorId: null,
+    anchorPos: null,
+    ropeLength: 20,
+    swingTime: 0,
+    zipCooldown: 0,
+    coyoteTime: 0,
+    isGrounded: false,
+    isFalling: false,
+    rollAngle: 0,
+    pitchAngle: 0,
+    forwardSpeed: 26,
+    ...overrides,
+  };
+}
+
+test('attachWeb preserves forward momentum and sets taut rope length', () => {
+  const player = makePlayer({ pos: { x: 0, y: 14, z: 0 }, vel: { x: 3, y: -2, z: -28 } });
+  const anchor: AnchorData = { id: 1, pos: { x: 8, y: 30, z: -22 }, kind: 'pole', side: 1 };
+
+  attachWeb(player, anchor, false);
+
+  assert.equal(player.isSwinging, true);
+  assert.equal(player.anchorId, 1);
+  assert.ok(player.vel.z <= -26, `Expected forward momentum preserved, got vz=${player.vel.z}`);
+  assert.ok(player.ropeLength >= WORLD.MIN_ROPE_LENGTH && player.ropeLength <= WORLD.MAX_ROPE_LENGTH);
+});
+
+test('attachWeb and stepPlayerPhysics smoothly pull player without frame-1 teleport', () => {
+  const player = makePlayer({ pos: { x: -4, y: 12, z: 0 }, vel: { x: 0, y: -4, z: -26 } });
+  const anchor: AnchorData = { id: 2, pos: { x: 8, y: 30, z: -20 }, kind: 'pole', side: 1 };
+
+  const preDist = vecDist(player.pos, anchor.pos);
+  attachWeb(player, anchor, false);
+  const postAttachDist = vecDist(player.pos, anchor.pos);
+  assert.equal(postAttachDist, preDist, 'attachWeb must not teleport player position on attach');
+  assert.ok(player.ropeLength >= preDist - 0.001, 'ropeLength must start taut at exact distance, never snapped shorter');
+
+  const startRope = player.ropeLength;
+  assert.ok(player.vel.x > 0, 'Web attach should start gently pulling player toward anchor');
+  assert.ok(player.vel.y > -4, 'Web attach should start gently lifting player upward');
+
+  for (let i = 0; i < 30; i++) {
+    stepPlayerPhysics(player, { steerX: 0, steerY: 0 }, 0.016, 26);
+    const dist = vecDist(player.pos, anchor.pos);
+    assert.ok(dist <= player.ropeLength + 0.08, `Player stretched rope: dist=${dist} > ropeLength=${player.ropeLength}`);
+  }
+  assert.ok(player.ropeLength < startRope, 'Web should smoothly reel shorter during the catch pull phase');
+  assert.ok(player.pos.x > -2.5, 'Player should have been pulled smoothly toward the right anchor');
+  assert.ok(player.pos.z < -10, 'Player should advance forward along -Z');
+});
+
+test('getCoinProximityParams expands on swing and multiplies with magnet', () => {
+  const air = getCoinProximityParams(false, false);
+  const swing = getCoinProximityParams(false, true);
+  const magnet = getCoinProximityParams(true, false);
+
+  assert.ok(air.pullRadius >= 6, 'Base proximity should comfortably attract nearby coins');
+  assert.ok(swing.pullRadius > air.pullRadius, 'Swinging should grant wider coin pickup range');
+  assert.ok(magnet.pullRadius > swing.pullRadius * 3, 'Magnet should dramatically increase pull range');
+});
+
+test('releaseWeb rewards sweet-spot upswing with forward and upward boost', () => {
+  const player = makePlayer({
+    pos: { x: 0, y: 16, z: -10 },
+    vel: { x: 0, y: 6, z: -28 },
+    isSwinging: true,
+    anchorId: 3,
+    anchorPos: { x: 0, y: 30, z: -18 },
+    ropeLength: 16,
+    swingTime: 0.55,
+  });
+
+  const beforeVz = player.vel.z;
+  const beforeVy = player.vel.y;
+  const res = releaseWeb(player, false);
+
+  assert.equal(res.released, true);
+  assert.equal(res.sweetSpot, true);
+  assert.equal(player.isSwinging, false);
+  assert.ok(player.vel.z < beforeVz - 3, 'Sweet spot should increase forward speed');
+  assert.ok(player.vel.y > beforeVy, 'Sweet spot should grant upward lift');
+});
+
+test('findBestAnchor selects forward elevated anchor and respects steering bias', () => {
+  const anchors: AnchorData[] = [
+    { id: 10, pos: { x: -10, y: 28, z: -26 }, kind: 'pole', side: -1 },
+    { id: 11, pos: { x: 10, y: 28, z: -26 }, kind: 'pole', side: 1 },
+    { id: 12, pos: { x: 0, y: 30, z: 20 }, kind: 'pole', side: 0 }, // behind player
+  ];
+
+  const pickRight = findBestAnchor({ x: 0, y: 15, z: 0 }, { x: 0, y: 0, z: -26 }, anchors, 1);
+  const pickLeft = findBestAnchor({ x: 0, y: 15, z: 0 }, { x: 0, y: 0, z: -26 }, anchors, -1);
+
+  assert.equal(pickRight?.id, 11);
+  assert.equal(pickLeft?.id, 10);
+});
+
+test('computeDifficulty ramps smoothly without sudden jumps', () => {
+  const start = computeDifficulty(0);
+  const mid = computeDifficulty(700);
+  const late = computeDifficulty(2500);
+
+  assert.ok(start.targetForwardSpeed < mid.targetForwardSpeed);
+  assert.ok(mid.targetForwardSpeed < late.targetForwardSpeed);
+  assert.equal(start.maxMissiles, 0);
+  assert.ok(late.maxMissiles >= 2);
+  assert.ok(late.targetForwardSpeed <= WORLD.MAX_FORWARD_SPEED);
+});
+
+test('checkObstacleProximity distinguishes hit, near-miss, and none', () => {
+  const obs: ObstacleBox = {
+    id: 1,
+    kind: 'drone',
+    center: { x: 0, y: 15, z: -20 },
+    halfExtents: { x: 2, y: 1.5, z: 1.5 },
+  };
+
+  assert.equal(checkObstacleProximity({ x: 0, y: 15, z: -20 }, 0.75, obs), 'hit');
+  assert.equal(checkObstacleProximity({ x: 3.6, y: 15, z: -20 }, 0.75, obs), 'near-miss');
+  assert.equal(checkObstacleProximity({ x: 10, y: 15, z: -20 }, 0.75, obs), 'none');
+});
+
+test('generateChunk produces valid canyon geometry, anchors, and coins', () => {
+  const rng = new SeededRng(42);
+  const gen = createGeneratorState();
+
+  const c0 = generateChunk(0, rng, gen);
+  assert.equal(c0.obstacles.length, 0, 'Opening chunk should be safe with no obstacles');
+  assert.ok(c0.buildings.some((b) => b.side === -1));
+  assert.ok(c0.buildings.some((b) => b.side === 1));
+  assert.ok(c0.anchors.length >= 3);
+  assert.ok(c0.coins.length >= 4);
+
+  const c2 = generateChunk(2, rng, gen);
+  assert.equal(c2.obstacles.length, 0, 'Opening chunks 0-2 should have no traps for a smooth start');
+  assert.ok(c2.powerUps.length >= 1, 'Chunk 2 should introduce a power-up');
+
+  const c6 = generateChunk(6, rng, gen);
+  assert.ok(c6.zStart < c2.zEnd);
+  assert.ok(c6.anchors.every((a) => a.pos.z <= c6.zStart + 5 && a.pos.z >= c6.zEnd - 5));
+  assert.ok(c6.obstacles.length <= 1, 'Early mid-run should still cap at 1 trap per chunk');
+
+  // Verify anchors span a rich mix of heights (not all at the same height)
+  const ys: number[] = [];
+  for (let i = 1; i <= 8; i++) {
+    const ch = generateChunk(i, rng, gen);
+    ch.anchors.forEach((a) => ys.push(a.pos.y));
+  }
+  const minY = Math.min(...ys);
+  const maxY = Math.max(...ys);
+  assert.ok(maxY - minY >= 14, `Expected varied anchor heights, got range ${minY.toFixed(1)}..${maxY.toFixed(1)}`);
+});
+
+test('calculateRunScore aggregates distance, coins, near misses, and sweet spots', () => {
+  assert.equal(calculateRunScore(100, 12, 500, 300), 2400);
+});
+
+test('rapid tap-release without swinging does not farm free speed or lift', () => {
+  const player = makePlayer({ pos: { x: 0, y: 15, z: 0 }, vel: { x: 0, y: 0, z: -24 } });
+  const anchor: AnchorData = { id: 99, pos: { x: 6, y: 29, z: -24 }, kind: 'pole', side: 1 };
+
+  const startVz = player.vel.z;
+  for (let i = 0; i < 6; i++) {
+    attachWeb(player, anchor, false);
+    // Immediate tap release after 0.05s without holding a swing
+    stepPlayerPhysics(player, { steerX: 0, steerY: 0 }, 0.05, 24);
+    releaseWeb(player, false);
+    stepPlayerPhysics(player, { steerX: 0, steerY: 0 }, 0.05, 24);
+  }
+  assert.ok(
+    Math.abs(player.vel.z) < Math.abs(startVz) + 2.5,
+    `Expected rapid tapping not to inflate forward speed, got vz=${player.vel.z}`,
+  );
+  assert.ok(
+    player.vel.y < 3,
+    `Expected rapid tapping not to launch player upward infinitely, got vy=${player.vel.y}`,
+  );
+});
+
+test('chill mode spawns zero obstacles and disables missiles', () => {
+  const diff = computeDifficulty(2000, true);
+  assert.equal(diff.obstacleChance, 0);
+  assert.equal(diff.maxMissiles, 0);
+
+  const rng = new SeededRng(77);
+  const gen = createGeneratorState();
+  for (let i = 0; i < 12; i++) {
+    const chunk = generateChunk(i, rng, gen, { chill: true });
+    assert.equal(chunk.obstacles.length, 0, `Chunk ${i} in chill mode should have no obstacles`);
+    assert.ok(chunk.anchors.length >= 3);
+  }
+});
+
+test('computeDayNightState transitions smoothly across day, evening, and night', () => {
+  const day = computeDayNightState(0.08);
+  const evening = computeDayNightState(0.34);
+  const night = computeDayNightState(0.65);
+
+  assert.equal(day.label, 'Day');
+  assert.equal(evening.label, 'Evening');
+  assert.equal(night.label, 'Night');
+
+  assert.ok(night.windowEmissive > 1.2, 'Night windows should glow brightly yellow');
+  assert.ok(day.windowEmissive < 0.1, 'Day windows should not be emissive');
+  assert.ok(night.lampEmissive > day.lampEmissive * 4, 'Street lamps should light up strongly at night');
+  assert.ok(day.sunHeight > 0.7 && night.moonHeight > 0.7, 'Sun should be up by day and moon up by night');
+  assert.ok(night.starsOpacity > 0.8 && day.starsOpacity === 0);
+});
+
+test('chill mode landing rests flush on road and relaunches cleanly on web attach', () => {
+  const player = makePlayer({
+    pos: { x: 2, y: 3.5, z: -10 },
+    vel: { x: 5, y: -14, z: -26 },
+  });
+
+  for (let i = 0; i < 40; i++) {
+    stepPlayerPhysics(player, { steerX: 0, steerY: 0 }, 0.016, 24, {
+      chillRestOnGround: true,
+    });
+  }
+
+  assert.equal(player.isGrounded, true, 'Player should settle into grounded state on road');
+  assert.equal(player.pos.y, WORLD.FLOOR_Y, 'Player should rest flush at FLOOR_Y');
+  assert.equal(player.vel.x, 0);
+  assert.equal(player.vel.y, 0);
+  assert.equal(player.vel.z, 0);
+  assert.equal(player.forwardSpeed, 0);
+
+  const zAtRest = player.pos.z;
+  for (let i = 0; i < 20; i++) {
+    stepPlayerPhysics(player, { steerX: 1, steerY: 0 }, 0.016, 24, {
+      chillRestOnGround: true,
+    });
+  }
+  assert.equal(player.pos.z, zAtRest, 'Grounded player should stay at rest until web attach');
+
+  const anchor: AnchorData = { id: 501, pos: { x: 8, y: 24, z: -32 }, kind: 'pole', side: 1 };
+  attachWeb(player, anchor, false);
+  assert.equal(player.isGrounded, false);
+  assert.equal(player.isSwinging, true);
+  assert.ok(player.vel.y > 7, 'Launching from rest should lift hero upward');
+  assert.ok(player.vel.z < -12, 'Launching from rest should propel hero forward');
+});
+
+test('classic mode high-speed downward falls never clip below FLOOR_Y', () => {
+  const active = makePlayer({
+    pos: { x: 0, y: 4.0, z: 0 },
+    vel: { x: 0, y: -120, z: -46 },
+    isFalling: false,
+  });
+  for (let i = 0; i < 20; i++) {
+    stepPlayerPhysics(active, { steerX: 0, steerY: -1 }, 0.05, 46);
+    assert.ok(
+      active.pos.y >= WORLD.FLOOR_Y,
+      `Active player tunneled below road: y=${active.pos.y}`,
+    );
+  }
+
+  const tumbling = makePlayer({
+    pos: { x: 0, y: 5.0, z: 0 },
+    vel: { x: 0, y: -120, z: -46 },
+    isFalling: true,
+  });
+  for (let i = 0; i < 20; i++) {
+    stepPlayerPhysics(tumbling, { steerX: 0, steerY: -1 }, 0.05, 46);
+    assert.ok(
+      tumbling.pos.y >= WORLD.FLOOR_Y,
+      `Falling player tunneled below road: y=${tumbling.pos.y}`,
+    );
+  }
+});
+
+test('holding web stays attached above 20 km/h and auto-releases when speed drops below 20 km/h', () => {
+  // Normal mid-arc swing well above 20 km/h stays attached
+  const midSwing = makePlayer({
+    pos: { x: 0, y: 18, z: -16 },
+    vel: { x: 0, y: 9, z: -28 },
+    isSwinging: true,
+    anchorId: 776,
+    anchorPos: { x: 0, y: 31, z: -8 },
+    ropeLength: 19.5,
+    swingTime: 0.65,
+  });
+  stepPlayerPhysics(midSwing, { steerX: 0, steerY: 0 }, 0.016, 28);
+  assert.equal(midSwing.isSwinging, true, 'Web must stay attached while speed stays above 20 km/h');
+
+  // Even far past the anchor, staying above 20 km/h keeps the swing connected
+  const fastPast = makePlayer({
+    pos: { x: 0, y: 14, z: -22 },
+    vel: { x: 0, y: 2, z: -22 },
+    isSwinging: true,
+    anchorId: 778,
+    anchorPos: { x: 0, y: 31, z: -8 },
+    ropeLength: 23.0,
+    swingTime: 1.4,
+  });
+  stepPlayerPhysics(fastPast, { steerX: 0, steerY: 0 }, 0.016, 24);
+  assert.equal(fastPast.isSwinging, true, 'Web should remain attached while forward speed is still well above 20 km/h');
+
+  // Once radial tension pulls speed below 20 km/h (< 5.56 m/s) behind anchor, auto-release fires
+  const stalled = makePlayer({
+    pos: { x: 0, y: 21, z: -27 },
+    vel: { x: 0, y: 1, z: -24 },
+    isSwinging: true,
+    anchorId: 777,
+    anchorPos: { x: 0, y: 22, z: -8 },
+    ropeLength: 19.0,
+    swingTime: 1.1,
+  });
+  stepPlayerPhysics(stalled, { steerX: 0, steerY: 0 }, 0.016, 24);
+  assert.equal(stalled.isSwinging, false, 'Web must auto-release once speed reaches below 20 km/h');
+  assert.equal(stalled.anchorId, null);
+  assert.ok(Math.abs(stalled.vel.z) * 3.6 < 20, `Expected released speed below 20 km/h, got ${(Math.abs(stalled.vel.z) * 3.6).toFixed(1)} km/h`);
+});
+
+test('portalHole lets player thread center safely while outer frame registers hit', () => {
+  const portal: ObstacleBox = {
+    id: 42,
+    kind: 'portal',
+    center: { x: 1, y: 21, z: -30 },
+    halfExtents: { x: 18, y: 18, z: 1.2 },
+    portalHole: { halfW: 6.2, halfH: 5.4 },
+  };
+  assert.equal(checkObstacleProximity({ x: 1, y: 21, z: -30 }, 0.75, portal), 'none');
+  assert.equal(checkObstacleProximity({ x: 4.5, y: 23, z: -30 }, 0.75, portal), 'none');
+  assert.equal(checkObstacleProximity({ x: 1, y: 30, z: -30 }, 0.75, portal), 'hit');
+  assert.equal(checkObstacleProximity({ x: 11, y: 21, z: -30 }, 0.75, portal), 'hit');
+});
+
+test('generator prevents consecutive bridges, guarantees bridge escape anchors, balances high anchors & obstacle spacing', () => {
+  const rng = new SeededRng(909);
+  const gen = createGeneratorState();
+  let lastBridgeChunk = -99;
+  let lastObsZ = 999;
+  let lastObsKind: string | null = null;
+  let highAnchors = 0;
+  let totalAnchors = 0;
+  let highObstacles = 0;
+  let totalObstacles = 0;
+  let lowBridges = 0;
+  let highBridges = 0;
+  let portals = 0;
+
+  for (let i = 0; i < 80; i++) {
+    const ch = generateChunk(i, rng, gen);
+    assert.ok(ch.anchors.length >= 3, `Chunk ${i} should have at least 3 anchors`);
+    totalAnchors += ch.anchors.length;
+    highAnchors += ch.anchors.filter((a) => a.pos.y >= 32).length;
+
+    const bridges = ch.obstacles.filter((o) => o.kind === 'bridge');
+    const wires = ch.obstacles.filter((o) => o.kind === 'wire');
+    const chunkPortals = ch.obstacles.filter((o) => o.kind === 'portal');
+    assert.ok(bridges.length <= 1, `Chunk ${i} spawned multiple bridges`);
+    assert.ok(!(bridges.length > 0 && wires.length > 0), `Chunk ${i} mixed bridge and wire together`);
+    assert.ok(!(chunkPortals.length > 0 && (bridges.length > 0 || wires.length > 0)), `Chunk ${i} mixed portal with bridge/wire`);
+    portals += chunkPortals.length;
+    for (const p of chunkPortals) {
+      assert.ok(p.portalHole && p.portalHole.halfW >= 5 && p.portalHole.halfH >= 4.5, 'Portal must define generous pass-through hole');
+    }
+
+    for (const o of ch.obstacles) {
+      totalObstacles++;
+      if (o.center.y >= 25) highObstacles++;
+      const gap = lastObsZ - o.center.z;
+      assert.ok(gap >= 19.4, `Obstacles too close (${gap.toFixed(1)}m) in chunk ${i}`);
+      if (lastObsKind === 'bridge' || lastObsKind === 'wire' || lastObsKind === 'portal') {
+        assert.ok(gap >= 24.9, `Insufficient gap (${gap.toFixed(1)}m) after ${lastObsKind} in chunk ${i}`);
+      }
+      lastObsZ = o.center.z;
+      lastObsKind = o.kind;
+    }
+
+    if (bridges.length === 1) {
+      assert.ok(i - lastBridgeChunk >= 3, `Chunk ${i} spawned bridge too close to chunk ${lastBridgeChunk}`);
+      lastBridgeChunk = i;
+      const b = bridges[0];
+      if (b.center.y >= 22) highBridges++;
+      else lowBridges++;
+      const hasRescue = ch.anchors.some(
+        (a) => a.pos.z > b.center.z && a.pos.z - b.center.z <= 24 && a.pos.y >= b.center.y + 13,
+      );
+      assert.ok(hasRescue, `Bridge in chunk ${i} missing elevated escape anchor ahead of it`);
+    }
+  }
+
+  assert.ok(WORLD.MAX_Y >= 60, 'Player should be allowed to soar high above rooftop anchors');
+  assert.ok(highAnchors / totalAnchors >= 0.32, `Expected rich high anchor mix, got ${highAnchors}/${totalAnchors}`);
+  assert.ok(totalObstacles >= 35, `Expected lively obstacle count across 80 chunks, got ${totalObstacles}`);
+  assert.ok(highObstacles >= 8, `Expected obstacles extending into high airspace so high swings stay engaging, got ${highObstacles}`);
+  assert.ok(lowBridges >= 1 && highBridges >= 1, `Expected both low and high bridges, got low=${lowBridges} high=${highBridges}`);
+  assert.ok(portals >= 1, `Expected giant-hole portal walls across 80 chunks, got ${portals}`);
+});
+
