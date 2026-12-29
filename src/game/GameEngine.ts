@@ -19,7 +19,7 @@ import {
 import {
   attachWeb,
   calculateRunScore,
-  checkObstacleProximity,
+  checkObstacleSwept,
   clamp,
   computeDayNightState,
   computeDifficulty,
@@ -94,6 +94,7 @@ const _proj = new THREE.Vector3();
 const _raycaster = new THREE.Raycaster();
 const _ndc = new THREE.Vector2();
 const _aimPlane = new THREE.Plane(new THREE.Vector3(0, 0, 1), 0);
+const _prevPlayerPos = { x: 0, y: 18, z: 0 };
 
 // Pre-allocated day/night palette & scratch colors (zero GC per frame)
 const _skyDayTop = new THREE.Color(0x2f74c9);
@@ -125,21 +126,31 @@ const _colA = new THREE.Color();
 const _colB = new THREE.Color();
 const _colC = new THREE.Color();
 
-function disposeObjectResources(root: THREE.Object3D): void {
+export function disposeObjectResources(root: THREE.Object3D): void {
+  const geometries = new Set<THREE.BufferGeometry>();
+  const materials = new Set<THREE.Material>();
+
   root.traverse((obj) => {
-    if (obj instanceof THREE.Mesh) {
+    if (
+      obj instanceof THREE.Mesh ||
+      obj instanceof THREE.Points ||
+      obj instanceof THREE.Line
+    ) {
       if (obj.geometry && !obj.geometry.userData.sharedResource) {
-        obj.geometry.dispose();
+        geometries.add(obj.geometry);
       }
       if (Array.isArray(obj.material)) {
         for (const m of obj.material) {
-          if (m && !m.userData.sharedResource) m.dispose();
+          if (m && !m.userData.sharedResource) materials.add(m);
         }
       } else if (obj.material && !obj.material.userData.sharedResource) {
-        obj.material.dispose();
+        materials.add(obj.material);
       }
     }
   });
+
+  geometries.forEach((g) => g.dispose());
+  materials.forEach((m) => m.dispose());
 }
 
 function detectSoftwareGl(): boolean {
@@ -165,6 +176,7 @@ export class GameEngine {
   private renderer!: THREE.WebGLRenderer;
   private scene!: THREE.Scene;
   private camera!: THREE.PerspectiveCamera;
+  private envRT: THREE.WebGLRenderTarget | null = null;
   private textures!: CityTextures;
   private hemiLight!: THREE.HemisphereLight;
   private sunLight!: THREE.DirectionalLight;
@@ -394,7 +406,10 @@ export class GameEngine {
 
     // Mandatory RoomEnvironment PMREM studio reflection map
     const pmrem = new THREE.PMREMGenerator(this.renderer);
-    this.scene.environment = pmrem.fromScene(new RoomEnvironment(), 0.04).texture;
+    const roomEnv = new RoomEnvironment();
+    this.envRT = pmrem.fromScene(roomEnv, 0.04);
+    this.scene.environment = this.envRT.texture;
+    roomEnv.dispose();
     pmrem.dispose();
 
     this.camera = new THREE.PerspectiveCamera(64, w / h, 0.2, 520);
@@ -1617,6 +1632,9 @@ export class GameEngine {
       const steer = this.getSteerInput();
 
       const wasSwingingBefore = this.player.isSwinging;
+      _prevPlayerPos.x = this.player.pos.x;
+      _prevPlayerPos.y = this.player.pos.y;
+      _prevPlayerPos.z = this.player.pos.z;
       stepPlayerPhysics(this.player, steer, simDt, diff.targetForwardSpeed, {
         superSwing: this.activePowerUps.has('superswing'),
         speedBoost: this.activePowerUps.has('speed'),
@@ -1725,8 +1743,11 @@ export class GameEngine {
     const speedBoost = this.activePowerUps.has('speed');
 
     this.chunks.forEach((cv) => {
-      // Animate & check obstacles
+      // Animate & check obstacles using swept player & moving-obstacle motion
+      const sweepMinZ = Math.min(_prevPlayerPos.z, this.player.pos.z) - 14;
+      const sweepMaxZ = Math.max(_prevPlayerPos.z, this.player.pos.z) + 14;
       for (const obs of cv.data.obstacles) {
+        const prevObsX = obs.center.x;
         if (obs.moving && obs.baseX !== undefined && obs.moveAmp && obs.moveFreq) {
           obs.center.x =
             obs.baseX +
@@ -1736,11 +1757,17 @@ export class GameEngine {
           if (m) m.position.x = obs.center.x;
         }
 
-        // Skip distant obstacles
-        if (Math.abs(obs.center.z - this.player.pos.z) > 14) continue;
+        // Skip obstacles outside the player's swept Z interval
+        if (obs.center.z < sweepMinZ || obs.center.z > sweepMaxZ) continue;
         if (obs.hit) continue;
 
-        const res = checkObstacleProximity(this.player.pos, WORLD.PLAYER_RADIUS, obs);
+        const res = checkObstacleSwept(
+          _prevPlayerPos,
+          this.player.pos,
+          WORLD.PLAYER_RADIUS,
+          obs,
+          prevObsX,
+        );
         if (res === 'hit') {
           obs.hit = true;
           if (speedBoost) {
@@ -1768,6 +1795,7 @@ export class GameEngine {
 
         // Reward cleanly threading the center aperture of a giant-hole portal wall
         if (
+          !obs.hit &&
           !obs.threaded &&
           obs.portalHole &&
           this.player.pos.z < obs.center.z - obs.halfExtents.z &&
@@ -2688,19 +2716,14 @@ export class GameEngine {
     this.resizeObserver?.disconnect();
     this.boundCleanup.forEach((fn) => fn());
     this.sound.dispose();
-    this.textures.dispose();
-    this.scene.traverse((obj) => {
-      if (obj instanceof THREE.Mesh) {
-        if (obj.geometry && !obj.geometry.userData.sharedResource) obj.geometry.dispose();
-        if (Array.isArray(obj.material)) {
-          obj.material.forEach((m) => {
-            if (m && !m.userData.sharedResource) m.dispose();
-          });
-        } else if (obj.material && !obj.material.userData.sharedResource) {
-          obj.material.dispose();
-        }
-      }
-    });
+    this.clearChunks();
+    this.clearMissiles();
+    this.currentLockedAnchor = null;
+    disposeObjectResources(this.scene);
+    this.envRT?.dispose();
+    this.envRT = null;
+    this.scene.environment = null;
+    this.cloudMat?.dispose();
     [
       this.sharedRoadGeo,
       this.sharedLampPoleGeo,
@@ -2725,6 +2748,8 @@ export class GameEngine {
       this.roadMat,
       this.beaconMat,
     ].forEach((m) => m?.dispose());
+    this.textures.dispose();
+    this.renderer.renderLists?.dispose();
     this.renderer.dispose();
     if (this.renderer.domElement.parentElement === this.container) {
       this.container.removeChild(this.renderer.domElement);

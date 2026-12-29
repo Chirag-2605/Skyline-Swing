@@ -4,11 +4,13 @@ import {
   attachWeb,
   calculateRunScore,
   checkObstacleProximity,
+  checkObstacleSwept,
   computeDayNightState,
   computeDifficulty,
   findBestAnchor,
   getCoinProximityParams,
   releaseWeb,
+  scoreAnchorCandidate,
   stepPlayerPhysics,
   vecDist,
 } from './physics';
@@ -415,4 +417,160 @@ test('generator prevents consecutive bridges, guarantees bridge escape anchors, 
   assert.ok(lowBridges >= 1 && highBridges >= 1, `Expected both low and high bridges, got low=${lowBridges} high=${highBridges}`);
   assert.ok(portals >= 1, `Expected giant-hole portal walls across 80 chunks, got ${portals}`);
 });
+
+test('anchor selection enforces WORLD.MAX_ROPE_LENGTH and attachWeb never initializes shorter than actual distance', () => {
+  const playerPos = { x: 0, y: 15, z: 0 };
+  const playerVel = { x: 0, y: 0, z: -26 };
+
+  // Within valid range (28m forward, 10m up -> ~29.7m)
+  const validAnchor: AnchorData = { id: 901, pos: { x: 0, y: 25, z: -28 }, kind: 'pole', side: 0 };
+  // Exactly at maximum rope length (48.0m straight ahead at same height)
+  const exactMaxAnchor: AnchorData = {
+    id: 902,
+    pos: { x: 0, y: 15, z: -WORLD.MAX_ROPE_LENGTH },
+    kind: 'pole',
+    side: 0,
+  };
+  // Beyond maximum rope length (60m ahead, 10m up -> ~60.8m)
+  const tooFarAnchor: AnchorData = { id: 903, pos: { x: 0, y: 25, z: -60 }, kind: 'pole', side: 0 };
+  // Within old dz <= 76 limit but beyond 3D MAX_ROPE_LENGTH via diagonal offset (~51.2m)
+  const diagTooFarAnchor: AnchorData = { id: 904, pos: { x: 16, y: 31, z: -46 }, kind: 'pole', side: 1 };
+
+  assert.ok(Number.isFinite(scoreAnchorCandidate(playerPos, playerVel, validAnchor)));
+  assert.ok(Number.isFinite(scoreAnchorCandidate(playerPos, playerVel, exactMaxAnchor)));
+  assert.equal(scoreAnchorCandidate(playerPos, playerVel, tooFarAnchor), -Infinity);
+  assert.equal(scoreAnchorCandidate(playerPos, playerVel, diagTooFarAnchor), -Infinity);
+
+  // findBestAnchor must ignore out-of-range anchors and pick the exact-boundary anchor when it is the only valid one
+  assert.equal(findBestAnchor(playerPos, playerVel, [tooFarAnchor, diagTooFarAnchor]), null);
+  assert.equal(findBestAnchor(playerPos, playerVel, [tooFarAnchor, exactMaxAnchor])?.id, exactMaxAnchor.id);
+
+  // Attaching to exact-max-range anchor must not teleport position and must keep ropeLength == actual distance
+  const pExact = makePlayer({ pos: { ...playerPos }, vel: { ...playerVel } });
+  const exactPreDist = vecDist(pExact.pos, exactMaxAnchor.pos);
+  attachWeb(pExact, exactMaxAnchor, false);
+  assert.deepEqual(pExact.pos, playerPos, 'attachWeb must not change player position');
+  assert.equal(pExact.ropeLength, exactPreDist);
+  assert.equal(pExact.ropeLength, WORLD.MAX_ROPE_LENGTH);
+
+  // Even if attachWeb is called directly with an anchor beyond MAX_ROPE_LENGTH, ropeLength must never be shorter than dist
+  const pDirectFar = makePlayer({ pos: { ...playerPos }, vel: { ...playerVel } });
+  const farPreDist = vecDist(pDirectFar.pos, tooFarAnchor.pos);
+  attachWeb(pDirectFar, tooFarAnchor, false);
+  assert.deepEqual(pDirectFar.pos, playerPos, 'attachWeb must not snap player position even for direct far attach');
+  assert.ok(pDirectFar.ropeLength >= farPreDist, `Expected ropeLength (${pDirectFar.ropeLength}) >= actual dist (${farPreDist})`);
+
+  // Normal swinging and releasing after valid attachment works smoothly without teleportation
+  const pSwing = makePlayer({ pos: { ...playerPos }, vel: { ...playerVel } });
+  const validPreDist = vecDist(pSwing.pos, validAnchor.pos);
+  attachWeb(pSwing, validAnchor, false);
+  assert.equal(pSwing.ropeLength, validPreDist);
+  for (let i = 0; i < 25; i++) {
+    const prevZ = pSwing.pos.z;
+    stepPlayerPhysics(pSwing, { steerX: 0, steerY: 0 }, 0.016, 26);
+    assert.ok(pSwing.pos.z < prevZ, 'Player should swing forward smoothly along -Z');
+    assert.ok(Math.abs(pSwing.pos.z - prevZ) < 1.2, 'Single physics step must not teleport player');
+  }
+  const rel = releaseWeb(pSwing, false);
+  assert.equal(rel.released, true);
+  assert.equal(pSwing.isSwinging, false);
+  assert.equal(pSwing.anchorId, null);
+});
+
+test('checkObstacleSwept prevents tunnelling across thin wires, solid obstacles, moving drones, and portal walls', () => {
+  const r = WORLD.PLAYER_RADIUS;
+
+  // 1. Player crossing a thin wire between two frames at speed-boost velocity (~4m step)
+  const wire: ObstacleBox = {
+    id: 1001,
+    kind: 'wire',
+    center: { x: 0, y: 18, z: -30 },
+    halfExtents: { x: WORLD.PLAY_HALF_WIDTH, y: 0.9, z: 0.7 },
+  };
+  assert.equal(
+    checkObstacleSwept({ x: 0, y: 18, z: -27.5 }, { x: 0, y: 18, z: -32.5 }, r, wire),
+    'hit',
+    'High-speed step crossing a thin wire must register a hit',
+  );
+  // Old point check at endpoint only saw a near-miss (completely missed the collision!)
+  assert.equal(checkObstacleProximity({ x: 0, y: 18, z: -32.5 }, r, wire), 'near-miss');
+
+  // 2. Player passing completely through a normal obstacle at high speed
+  const gantry: ObstacleBox = {
+    id: 1002,
+    kind: 'gantry',
+    center: { x: 0, y: 16, z: -50 },
+    halfExtents: { x: 11.5, y: 2.2, z: 1.4 },
+  };
+  assert.equal(
+    checkObstacleSwept({ x: 2, y: 16, z: -45 }, { x: 2, y: 16, z: -55 }, r, gantry),
+    'hit',
+    'High-speed step passing through a gantry must register a hit',
+  );
+
+  // 3. Player narrowly avoiding an obstacle awards near-miss once and never false-positives on hit
+  assert.equal(
+    checkObstacleSwept({ x: 0, y: 20.5, z: -27.5 }, { x: 0, y: 20.5, z: -32.5 }, r, wire),
+    'near-miss',
+    'Passing narrowly above a thin wire should trigger near-miss',
+  );
+  wire.nearMissed = true;
+  assert.equal(
+    checkObstacleSwept({ x: 0, y: 20.5, z: -27.5 }, { x: 0, y: 20.5, z: -32.5 }, r, wire),
+    'none',
+    'Already near-missed obstacle must not trigger duplicate near-miss',
+  );
+
+  // 4. Player correctly passing through a giant-hole portal opening at high speed vs clipping frame
+  const portal: ObstacleBox = {
+    id: 1003,
+    kind: 'portal',
+    center: { x: 1, y: 21, z: -70 },
+    halfExtents: { x: WORLD.CANYON_HALF_WIDTH + 3.2, y: 18.0, z: 1.8 },
+    portalHole: { halfW: 6.2, halfH: 5.4 },
+  };
+  assert.equal(
+    checkObstacleSwept({ x: 1, y: 21, z: -64 }, { x: 1, y: 21, z: -76 }, r, portal),
+    'none',
+    'Flying straight through the center portal aperture must stay safe',
+  );
+  assert.equal(
+    checkObstacleSwept({ x: 1, y: 31, z: -64 }, { x: 1, y: 31, z: -76 }, r, portal),
+    'hit',
+    'High-speed crossing through the upper portal wall must register hit',
+  );
+  assert.equal(
+    checkObstacleSwept({ x: 3, y: 21, z: -64 }, { x: 10, y: 21, z: -76 }, r, portal),
+    'hit',
+    'Diagonal crossing that clips the side edge of the portal wall must register hit',
+  );
+
+  // 5. Moving drone sweeping laterally across player path between two frames
+  const drone: ObstacleBox = {
+    id: 1004,
+    kind: 'drone',
+    center: { x: -4, y: 18, z: -40 }, // end X = -4 (moved from +4 -> -4 across x = 0!)
+    halfExtents: { x: 2.2, y: 1.15, z: 1.8 },
+    moving: true,
+  };
+  assert.equal(
+    checkObstacleSwept({ x: 0, y: 18, z: -38 }, { x: 0, y: 18, z: -42 }, r, drone, 4),
+    'hit',
+    'Drone sweeping from X=+4 to X=-4 across player path at X=0 must register hit',
+  );
+
+  // 6. Normal-speed movement cleanly clearing obstacles without false positives
+  assert.equal(
+    checkObstacleSwept({ x: 0, y: 26, z: -29 }, { x: 0, y: 26, z: -29.4 }, r, wire),
+    'none',
+    'Clear headroom well above wire must never false-positive',
+  );
+  assert.equal(
+    checkObstacleSwept({ x: 15, y: 16, z: -49 }, { x: 15, y: 16, z: -49.5 }, r, gantry),
+    'none',
+    'Wide lateral clearance beside gantry must never false-positive',
+  );
+});
+
+
 

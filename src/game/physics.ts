@@ -106,10 +106,10 @@ export function scoreAnchorCandidate(
 ): number {
   // Player travels toward -Z. Valid anchors are ahead of the player (or nearly overhead).
   const dz = playerPos.z - anchor.pos.z;
-  if (dz < -4 || dz > 76) return -Infinity;
+  if (dz < -4 || dz > WORLD.MAX_ROPE_LENGTH) return -Infinity;
 
   const dist = vecDist(playerPos, anchor.pos);
-  if (dist < 6 || dist > 92) return -Infinity;
+  if (dist < 6 || dist > WORLD.MAX_ROPE_LENGTH) return -Infinity;
 
   // Allow high, mid, and low anchors even when soaring above rooftops
   const dy = anchor.pos.y - playerPos.y;
@@ -180,7 +180,7 @@ export function attachWeb(
   state.anchorId = anchor.id;
   state.anchorPos = { x: anchor.pos.x, y: anchor.pos.y, z: anchor.pos.z };
   // Start rope at exact current distance (never shorter!) so attaching NEVER teleports the player on frame 1
-  state.ropeLength = clamp(dist, WORLD.MIN_ROPE_LENGTH, WORLD.MAX_ROPE_LENGTH);
+  state.ropeLength = Math.max(dist, WORLD.MIN_ROPE_LENGTH);
   state.swingTime = 0;
   state.coyoteTime = 0.12;
 
@@ -551,6 +551,236 @@ export function checkObstacleProximity(
     playerPos.z > obs.center.z - obs.halfExtents.z - 2.5
   ) {
     return 'near-miss';
+  }
+
+  return 'none';
+}
+
+function segmentAabbInterval(
+  p0x: number,
+  p0y: number,
+  p0z: number,
+  dx: number,
+  dy: number,
+  dz: number,
+  hx: number,
+  hy: number,
+  hz: number,
+): [number, number] | null {
+  let tMin = 0;
+  let tMax = 1;
+
+  // X slab
+  if (Math.abs(dx) < 1e-8) {
+    if (p0x < -hx || p0x > hx) return null;
+  } else {
+    const inv = 1 / dx;
+    let t1 = (-hx - p0x) * inv;
+    let t2 = (hx - p0x) * inv;
+    if (t1 > t2) {
+      const tmp = t1;
+      t1 = t2;
+      t2 = tmp;
+    }
+    if (t1 > tMin) tMin = t1;
+    if (t2 < tMax) tMax = t2;
+    if (tMin > tMax) return null;
+  }
+
+  // Y slab
+  if (Math.abs(dy) < 1e-8) {
+    if (p0y < -hy || p0y > hy) return null;
+  } else {
+    const inv = 1 / dy;
+    let t1 = (-hy - p0y) * inv;
+    let t2 = (hy - p0y) * inv;
+    if (t1 > t2) {
+      const tmp = t1;
+      t1 = t2;
+      t2 = tmp;
+    }
+    if (t1 > tMin) tMin = t1;
+    if (t2 < tMax) tMax = t2;
+    if (tMin > tMax) return null;
+  }
+
+  // Z slab
+  if (Math.abs(dz) < 1e-8) {
+    if (p0z < -hz || p0z > hz) return null;
+  } else {
+    const inv = 1 / dz;
+    let t1 = (-hz - p0z) * inv;
+    let t2 = (hz - p0z) * inv;
+    if (t1 > t2) {
+      const tmp = t1;
+      t1 = t2;
+      t2 = tmp;
+    }
+    if (t1 > tMin) tMin = t1;
+    if (t2 < tMax) tMax = t2;
+    if (tMin > tMax) return null;
+  }
+
+  return [tMin, tMax];
+}
+
+function pointToAabbDistSq(
+  px: number,
+  py: number,
+  pz: number,
+  hx: number,
+  hy: number,
+  hz: number,
+): number {
+  const cx = Math.max(Math.abs(px) - hx, 0);
+  const cy = Math.max(Math.abs(py) - hy, 0);
+  const cz = Math.max(Math.abs(pz) - hz, 0);
+  return cx * cx + cy * cy + cz * cz;
+}
+
+/**
+ * Zero-allocation swept collision test from prevPlayerPos -> currPlayerPos
+ * evaluated in the obstacle's local frame (supports moving obstacles along X
+ * via prevObsCenterX). Preserves exact sphere-vs-AABB, portal aperture, and
+ * near-miss tolerances from checkObstacleProximity().
+ */
+export function checkObstacleSwept(
+  prevPlayerPos: Vec3,
+  currPlayerPos: Vec3,
+  playerRadius: number,
+  obs: ObstacleBox,
+  prevObsCenterX = obs.center.x,
+): CollisionResult {
+  // Relative player motion in obstacle-local coordinates
+  const p0x = prevPlayerPos.x - prevObsCenterX;
+  const p0y = prevPlayerPos.y - obs.center.y;
+  const p0z = prevPlayerPos.z - obs.center.z;
+
+  const p1x = currPlayerPos.x - obs.center.x;
+  const p1y = currPlayerPos.y - obs.center.y;
+  const p1z = currPlayerPos.z - obs.center.z;
+
+  const dx = p1x - p0x;
+  const dy = p1y - p0y;
+  const dz = p1z - p0z;
+
+  // Hollow portal wall: exact Z-slab interval + convex center-hole check
+  if (obs.portalHole) {
+    const hz = obs.halfExtents.z + playerRadius * 0.85;
+    const zSpan = segmentAabbInterval(
+      0,
+      0,
+      p0z,
+      0,
+      0,
+      dz,
+      1,
+      1,
+      hz,
+    );
+    if (!zSpan) return 'none';
+
+    const t0 = zSpan[0];
+    const t1 = zSpan[1];
+    const safeX = obs.portalHole.halfW - playerRadius * 0.35;
+    const safeY = obs.portalHole.halfH - playerRadius * 0.35;
+    const outerX = obs.halfExtents.x + playerRadius;
+    const outerY = obs.halfExtents.y + playerRadius;
+
+    const e0x = p0x + dx * t0;
+    const e0y = p0y + dy * t0;
+    const e1x = p0x + dx * t1;
+    const e1y = p0y + dy * t1;
+
+    // By convexity, if both endpoints inside the Z-slab lie inside the opening, the entire crossing is clear
+    const inHole0 = Math.abs(e0x) < safeX && Math.abs(e0y) < safeY;
+    const inHole1 = Math.abs(e1x) < safeX && Math.abs(e1y) < safeY;
+    if (inHole0 && inHole1) return 'none';
+
+    // Check whether the XY sub-segment within [t0, t1] intersects the outer portal wall frame
+    const subSpan = segmentAabbInterval(
+      e0x,
+      e0y,
+      0,
+      e1x - e0x,
+      e1y - e0y,
+      0,
+      outerX,
+      outerY,
+      1,
+    );
+    return subSpan ? 'hit' : 'none';
+  }
+
+  const hx = obs.halfExtents.x;
+  const hy = obs.halfExtents.y;
+  const hz = obs.halfExtents.z;
+
+  // 1. Broad exact AABB slab check expanded by playerRadius for solid hit
+  const hitSpan = segmentAabbInterval(
+    p0x,
+    p0y,
+    p0z,
+    dx,
+    dy,
+    dz,
+    hx + playerRadius,
+    hy + playerRadius,
+    hz + playerRadius,
+  );
+  if (hitSpan) {
+    const t0 = hitSpan[0];
+    const t1 = hitSpan[1];
+    const segLen = Math.sqrt(dx * dx + dy * dy + dz * dz);
+    const subLen = (t1 - t0) * segLen;
+    const steps = Math.max(2, Math.min(12, Math.ceil(subLen / 0.35)));
+    const rSq = playerRadius * playerRadius;
+    for (let i = 0; i <= steps; i++) {
+      const t = t0 + ((t1 - t0) * i) / steps;
+      const sx = p0x + dx * t;
+      const sy = p0y + dy * t;
+      const sz = p0z + dz * t;
+      if (pointToAabbDistSq(sx, sy, sz, hx, hy, hz) <= rSq) {
+        return 'hit';
+      }
+    }
+  }
+
+  // 2. Near-miss sweep check (preserves exact margin and Z window of checkObstacleProximity)
+  if (!obs.nearMissed) {
+    const nearMargin = playerRadius + WORLD.NEAR_MISS_MARGIN;
+    const nearSpan = segmentAabbInterval(
+      p0x,
+      p0y,
+      p0z,
+      dx,
+      dy,
+      dz,
+      hx + nearMargin,
+      hy + nearMargin,
+      hz + nearMargin,
+    );
+    if (nearSpan) {
+      const t0 = nearSpan[0];
+      const t1 = nearSpan[1];
+      const nearSq = nearMargin * nearMargin;
+      const segLen = Math.sqrt(dx * dx + dy * dy + dz * dz);
+      const subLen = (t1 - t0) * segLen;
+      const steps = Math.max(2, Math.min(10, Math.ceil(subLen / 0.55)));
+      const zMinWindow = -hz - 2.5;
+      const zMaxWindow = hz + 1.0;
+      for (let i = 0; i <= steps; i++) {
+        const t = t0 + ((t1 - t0) * i) / steps;
+        const sz = p0z + dz * t;
+        if (sz < zMaxWindow && sz > zMinWindow) {
+          const sx = p0x + dx * t;
+          const sy = p0y + dy * t;
+          if (pointToAabbDistSq(sx, sy, sz, hx, hy, hz) <= nearSq) {
+            return 'near-miss';
+          }
+        }
+      }
+    }
   }
 
   return 'none';
