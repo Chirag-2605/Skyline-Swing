@@ -1,15 +1,19 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import * as THREE from 'three';
-import { disposeObjectResources } from './GameEngine';
+import { GameEngine, disposeObjectResources } from './GameEngine';
 import {
   createAnchorMesh,
   createCoinMesh,
+  createHeroModel,
   createMissileMesh,
   createObstacleMesh,
   createPowerUpMesh,
 } from './models';
-import { AnchorKind, ObstacleBox, ObstacleKind, PowerUpType } from './types';
+import { AnchorKind, ObstacleBox, ObstacleKind, PowerUpType, WORLD } from './types';
+import { createGeneratorState, SeededRng } from './generator';
+import { computeDifficulty } from './physics';
+import { CityTextures } from './textures';
 
 function makeObstacle(kind: ObstacleKind, id: number): ObstacleBox {
   if (kind === 'portal') {
@@ -248,5 +252,385 @@ test('repeated chunk creation/eviction and game resets keep shared coin resource
       res.dispose = fn;
     }
     origHazardDispose();
+  }
+});
+
+test('GameEngine lifecycle paths: chunks, missiles (hit & expiry), resets, and final idempotent dispose', () => {
+  const prevWindow = (globalThis as { window?: unknown }).window;
+  const prevCancelRaf = (globalThis as { cancelAnimationFrame?: unknown }).cancelAnimationFrame;
+  (globalThis as { window?: unknown }).window = { clearTimeout: () => {} };
+  (globalThis as { cancelAnimationFrame?: unknown }).cancelAnimationFrame = () => {};
+
+  const markShared = <T extends THREE.BufferGeometry | THREE.Material>(obj: T): T => {
+    obj.userData.sharedResource = true;
+    return obj;
+  };
+
+  const countDispose = <T extends { dispose: () => void }>(
+    obj: T,
+    counts: Map<unknown, number>,
+  ): T => {
+    counts.set(obj, 0);
+    const orig = obj.dispose.bind(obj);
+    obj.dispose = () => {
+      counts.set(obj, (counts.get(obj) ?? 0) + 1);
+      orig();
+    };
+    return obj;
+  };
+
+  const sharedCounts = new Map<unknown, number>();
+  const textureCounts = new Map<unknown, number>();
+  const engineOwnedCounts = new Map<unknown, number>();
+  const chunkNonSharedGeos = new Map<THREE.BufferGeometry, number>();
+  const chunkNonSharedMats = new Map<THREE.Material, number>();
+  const missileNonSharedGeos = new Map<THREE.BufferGeometry, number>();
+  const missileNonSharedMats = new Map<THREE.Material, number>();
+
+  const registerNonSharedGroup = (
+    root: THREE.Object3D,
+    geoMap: Map<THREE.BufferGeometry, number>,
+    matMap: Map<THREE.Material, number>,
+  ) => {
+    root.traverse((obj) => {
+      if (
+        obj instanceof THREE.Mesh ||
+        obj instanceof THREE.Points ||
+        obj instanceof THREE.Line
+      ) {
+        if (obj.geometry && !obj.geometry.userData.sharedResource && !geoMap.has(obj.geometry)) {
+          geoMap.set(obj.geometry, 0);
+          const orig = obj.geometry.dispose.bind(obj.geometry);
+          obj.geometry.dispose = () => {
+            geoMap.set(obj.geometry, (geoMap.get(obj.geometry) ?? 0) + 1);
+            orig();
+          };
+        }
+        const mats = Array.isArray(obj.material) ? obj.material : [obj.material];
+        for (const m of mats) {
+          if (m && !m.userData.sharedResource && !matMap.has(m)) {
+            matMap.set(m, 0);
+            const orig = m.dispose.bind(m);
+            m.dispose = () => {
+              matMap.set(m, (matMap.get(m) ?? 0) + 1);
+              orig();
+            };
+          }
+        }
+      }
+    });
+  };
+
+  const makeTex = () => countDispose(new THREE.Texture() as THREE.CanvasTexture, textureCounts);
+  const textures: CityTextures = {
+    facades: [makeTex(), makeTex()],
+    facadeEmissives: [makeTex(), makeTex()],
+    billboards: [makeTex(), makeTex()],
+    vintageSigns: [makeTex(), makeTex()],
+    gantrySign: makeTex(),
+    road: makeTex(),
+    hazardStripe: makeTex(),
+    contactShadow: makeTex(),
+    lampPool: makeTex(),
+    celestialGlow: makeTex(),
+    webSplat: makeTex(),
+    skyBackdrop: makeTex(),
+    dispose() {
+      this.facades.forEach((t) => t.dispose());
+      this.facadeEmissives.forEach((t) => t.dispose());
+      this.billboards.forEach((t) => t.dispose());
+      this.vintageSigns.forEach((t) => t.dispose());
+      this.gantrySign.dispose();
+      this.road.dispose();
+      this.hazardStripe.dispose();
+      this.contactShadow.dispose();
+      this.lampPool.dispose();
+      this.celestialGlow.dispose();
+      this.webSplat.dispose();
+      this.skyBackdrop.dispose();
+    },
+  };
+
+  // Track module-cached coin resources without mutating their shared ownership
+  const coinSample = createCoinMesh();
+  const coinFace = coinSample.children[0] as THREE.Mesh;
+  const coinRim = coinSample.children[1] as THREE.Mesh;
+  const coinResources = [
+    coinFace.geometry,
+    coinRim.geometry,
+    coinFace.material as THREE.Material,
+    coinRim.material as THREE.Material,
+  ];
+  const coinRestore: Array<{ res: { dispose: () => void }; orig: () => void }> = [];
+  const coinCounts = new Map<unknown, number>();
+  for (const res of coinResources) {
+    coinCounts.set(res, 0);
+    const orig = res.dispose.bind(res);
+    coinRestore.push({ res, orig });
+    res.dispose = () => {
+      coinCounts.set(res, (coinCounts.get(res) ?? 0) + 1);
+      orig();
+    };
+  }
+
+  try {
+    const scene = new THREE.Scene();
+    const envRT = countDispose(new THREE.WebGLRenderTarget(4, 4), engineOwnedCounts);
+    scene.environment = envRT.texture;
+
+    const sunLight = countDispose(new THREE.DirectionalLight(0xffffff, 1.5), engineOwnedCounts);
+    scene.add(sunLight);
+
+    const cloudMat = countDispose(
+      new THREE.MeshStandardMaterial({ color: 0xfff5eb }),
+      engineOwnedCounts,
+    );
+    const starsGeo = countDispose(new THREE.BufferGeometry(), engineOwnedCounts);
+    starsGeo.setAttribute('position', new THREE.BufferAttribute(new Float32Array([0, 10, 0]), 3));
+    const starsMat = countDispose(new THREE.PointsMaterial({ color: 0xe2e8f0 }), engineOwnedCounts);
+    const starsPoints = new THREE.Points(starsGeo, starsMat);
+    scene.add(starsPoints);
+
+    const cloudPuffGeo = countDispose(new THREE.SphereGeometry(1, 6, 4), engineOwnedCounts);
+    const cloudItemMat = countDispose(
+      new THREE.MeshStandardMaterial({ color: 0xfff5eb }),
+      engineOwnedCounts,
+    );
+    const cloudGroup = new THREE.Group();
+    cloudGroup.add(new THREE.Mesh(cloudPuffGeo, cloudItemMat));
+    cloudGroup.add(new THREE.Mesh(cloudPuffGeo, cloudItemMat));
+    scene.add(cloudGroup);
+
+    const hero = createHeroModel();
+    scene.add(hero.root);
+
+    let renderListsDisposes = 0;
+    let rendererDisposes = 0;
+    let soundDisposes = 0;
+    const domElement = { parentElement: null as unknown };
+    const container = {};
+
+    const buildingMaterials = textures.facades.map((t, idx) =>
+      countDispose(
+        markShared(
+          new THREE.MeshStandardMaterial({
+            map: t,
+            emissiveMap: textures.facadeEmissives[idx],
+          }),
+        ),
+        sharedCounts,
+      ),
+    );
+    const makeSharedMat = (opts?: THREE.MeshStandardMaterialParameters) =>
+      countDispose(markShared(new THREE.MeshStandardMaterial(opts)), sharedCounts);
+    const makeSharedGeo = <T extends THREE.BufferGeometry>(g: T) =>
+      countDispose(markShared(g), sharedCounts);
+
+    const engine = Object.create(GameEngine.prototype) as Record<string, unknown> & {
+      ensureChunk: (idx: number) => void;
+      manageChunks: () => void;
+      spawnMissile: () => void;
+      updateMissiles: (dt: number, diff: ReturnType<typeof computeDifficulty>) => void;
+      resetWorld: (isTitleAutopilot: boolean) => void;
+      dispose: () => void;
+      chunks: Map<number, { group: THREE.Group }>;
+      missiles: Array<{ pos: THREE.Vector3; life: number; mesh: THREE.Group; markerMesh: THREE.Group }>;
+    };
+
+    Object.assign(engine, {
+      container,
+      disposed: false,
+      frameId: 0,
+      resizeObserver: { disconnect: () => {} },
+      boundCleanup: [],
+      sound: {
+        dispose: () => { soundDisposes += 1; },
+        playMissileAlert: () => {},
+        playNearMiss: () => {},
+      },
+      renderer: {
+        domElement,
+        renderLists: { dispose: () => { renderListsDisposes += 1; } },
+        dispose: () => { rendererDisposes += 1; },
+      },
+      scene,
+      camera: new THREE.PerspectiveCamera(64, 16 / 9, 0.2, 520),
+      camPos: new THREE.Vector3(),
+      camLook: new THREE.Vector3(),
+      camRoll: 0,
+      camFov: 64,
+      envRT,
+      textures,
+      sunLight,
+      starsPoints,
+      cloudMat,
+      cloudItems: [{ group: cloudGroup, mat: cloudItemMat, x: 0, y: 0, z: 0, driftX: 0, driftZ: 0, maxOpacity: 1 }],
+      windStreaks: [],
+      buildingMaterials,
+      lampBulbMat: makeSharedMat(),
+      lampPoolMat: countDispose(markShared(new THREE.MeshBasicMaterial({ map: textures.lampPool })), sharedCounts),
+      trafficRedMat: makeSharedMat(),
+      trafficYellowMat: makeSharedMat(),
+      trafficGreenMat: makeSharedMat(),
+      roofMat: makeSharedMat(),
+      darkTrimMat: makeSharedMat(),
+      hazardMat: makeSharedMat({ map: textures.hazardStripe }),
+      roadMat: makeSharedMat({ map: textures.road }),
+      beaconMat: countDispose(markShared(new THREE.MeshBasicMaterial({ color: 0xef4444 })), sharedCounts),
+      sharedRoadGeo: makeSharedGeo(new THREE.PlaneGeometry(36, WORLD.CHUNK_LENGTH)),
+      sharedLampPoleGeo: makeSharedGeo(new THREE.CylinderGeometry(0.12, 0.16, 6.4, 6)),
+      sharedLampBulbGeo: makeSharedGeo(new THREE.BoxGeometry(0.95, 0.28, 0.48)),
+      sharedLampPoolGeo: makeSharedGeo(new THREE.PlaneGeometry(8.5, 8.5)),
+      sharedTrafficMastGeo: makeSharedGeo(new THREE.CylinderGeometry(0.16, 0.2, 7.2, 6)),
+      sharedTrafficArmGeo: makeSharedGeo(new THREE.BoxGeometry(4.2, 0.24, 0.24)),
+      sharedTrafficHousingGeo: makeSharedGeo(new THREE.BoxGeometry(0.7, 1.85, 0.52)),
+      sharedTrafficLensGeo: makeSharedGeo(new THREE.CircleGeometry(0.22, 8)),
+      sharedBeaconGeo: makeSharedGeo(new THREE.SphereGeometry(0.45, 6, 6)),
+      chunks: new Map(),
+      missiles: [],
+      nextMissileId: 1,
+      missileSpawnTimer: 99,
+      rng: new SeededRng(1234),
+      genState: createGeneratorState(),
+      gameState: 'playing',
+      settings: { mode: 'classic', timeOfDay: 'day', muted: true, perspective: 'third-person', graphics: 'auto' },
+      player: {
+        pos: { x: 0, y: 16, z: 0 },
+        vel: { x: 0, y: 0, z: -28 },
+        isSwinging: false,
+        anchorId: null,
+        anchorPos: null,
+        ropeLength: 20,
+        swingTime: 0,
+        zipCooldown: 0,
+        coyoteTime: 0,
+        isGrounded: false,
+        isFalling: false,
+        rollAngle: 0,
+        pitchAngle: 0,
+        forwardSpeed: 28,
+      },
+      activePowerUps: new Map(),
+      keys: new Set(),
+      mouseDown: false,
+      touchActive: false,
+      currentLockedAnchor: null,
+      spawnBurst: () => {},
+      showCallout: () => {},
+      handleObstacleCollision: () => {},
+      applyDayNightLighting: () => {},
+      syncHeroVisuals: () => {},
+      createInitialPlayer: () => ({
+        pos: { x: 0, y: 16, z: 0 },
+        vel: { x: 0, y: 0, z: -28 },
+        isSwinging: false,
+        anchorId: null,
+        anchorPos: null,
+        ropeLength: 20,
+        swingTime: 0,
+        zipCooldown: 0,
+        coyoteTime: 0,
+        isGrounded: false,
+        isFalling: false,
+        rollAngle: 0,
+        pitchAngle: 0,
+        forwardSpeed: 28,
+      }),
+    });
+
+    // 1. Repeated chunk creation and eviction via real ensureChunk() / manageChunks()
+    for (let step = 0; step < 12; step++) {
+      (engine.player as { pos: { z: number } }).pos.z = -step * WORLD.CHUNK_LENGTH;
+      engine.manageChunks();
+      engine.chunks.forEach((cv) => registerNonSharedGroup(cv.group, chunkNonSharedGeos, chunkNonSharedMats));
+    }
+    assert.ok(chunkNonSharedGeos.size > 0, 'Expected real chunk geometries to be created');
+    assert.ok(chunkNonSharedMats.size > 0, 'Expected real chunk materials to be created');
+
+    // Shared resources and textures must remain 0 disposals while chunks are evicted
+    for (const c of sharedCounts.values()) assert.equal(c, 0);
+    for (const c of textureCounts.values()) assert.equal(c, 0);
+    for (const c of coinCounts.values()) assert.equal(c, 0);
+
+    // 2. Real missile spawn, collision disposal, and expiry disposal
+    engine.spawnMissile();
+    const hitMissile = engine.missiles[0];
+    registerNonSharedGroup(hitMissile.mesh, missileNonSharedGeos, missileNonSharedMats);
+    registerNonSharedGroup(hitMissile.markerMesh, missileNonSharedGeos, missileNonSharedMats);
+    const pPos = (engine.player as { pos: { x: number; y: number; z: number } }).pos;
+    hitMissile.pos.set(pPos.x, pPos.y, pPos.z + 0.5);
+    (engine.activePowerUps as Map<string, number>).set('speed', 5);
+    const diff = computeDifficulty(0);
+    engine.updateMissiles(0.016, diff);
+    assert.equal(engine.missiles.length, 0, 'Collided missile must be removed');
+
+    engine.spawnMissile();
+    const expMissile = engine.missiles[0];
+    registerNonSharedGroup(expMissile.mesh, missileNonSharedGeos, missileNonSharedMats);
+    registerNonSharedGroup(expMissile.markerMesh, missileNonSharedGeos, missileNonSharedMats);
+    expMissile.life = 0.001;
+    engine.updateMissiles(0.016, diff);
+    assert.equal(engine.missiles.length, 0, 'Expired missile must be removed');
+
+    for (const c of missileNonSharedGeos.values()) assert.equal(c, 1);
+    for (const c of missileNonSharedMats.values()) assert.equal(c, 1);
+
+    // 3. Repeated world resets / game restarts via real resetWorld()
+    for (let r = 0; r < 3; r++) {
+      engine.spawnMissile();
+      registerNonSharedGroup(engine.missiles[0].mesh, missileNonSharedGeos, missileNonSharedMats);
+      registerNonSharedGroup(engine.missiles[0].markerMesh, missileNonSharedGeos, missileNonSharedMats);
+      engine.resetWorld(r === 0);
+      engine.chunks.forEach((cv) => registerNonSharedGroup(cv.group, chunkNonSharedGeos, chunkNonSharedMats));
+      assert.equal(engine.missiles.length, 0, 'resetWorld must clear active missiles');
+      for (const c of sharedCounts.values()) assert.equal(c, 0);
+      for (const c of textureCounts.values()) assert.equal(c, 0);
+      for (const c of engineOwnedCounts.values()) assert.equal(c, 0);
+    }
+
+    // 4. Final engine disposal (invoked twice to verify idempotency & no double-disposal)
+    engine.dispose();
+    engine.dispose();
+
+    assert.equal(engine.chunks.size, 0);
+    assert.equal(engine.missiles.length, 0);
+    assert.equal(engine.currentLockedAnchor, null);
+    assert.equal((engine.cloudItems as unknown[]).length, 0);
+    assert.equal((engine.windStreaks as unknown[]).length, 0);
+    assert.equal(scene.environment, null);
+    assert.equal(engine.envRT, null);
+
+    // Every non-shared chunk/missile resource disposed exactly once
+    for (const c of chunkNonSharedGeos.values()) assert.equal(c, 1);
+    for (const c of chunkNonSharedMats.values()) assert.equal(c, 1);
+    for (const c of missileNonSharedGeos.values()) assert.equal(c, 1);
+    for (const c of missileNonSharedMats.values()) assert.equal(c, 1);
+
+    // Every GameEngine-owned resource (including cloudMat, envRT, sunLight, starsPoints, cloud puff) disposed EXACTLY once
+    for (const [obj, c] of engineOwnedCounts) {
+      assert.equal(c, 1, `Expected engine-owned ${String((obj as { type?: string }).type ?? obj)} dispose count 1, got ${c}`);
+    }
+    assert.equal(engineOwnedCounts.get(cloudMat), 1, 'cloudMat must be disposed exactly once');
+    assert.equal(engineOwnedCounts.get(envRT), 1, 'envRT must be disposed exactly once');
+    assert.equal(engineOwnedCounts.get(sunLight), 1, 'sunLight must be disposed exactly once');
+    assert.equal(engineOwnedCounts.get(starsGeo), 1, 'starsGeo must be disposed exactly once');
+    assert.equal(engineOwnedCounts.get(starsMat), 1, 'starsMat must be disposed exactly once');
+
+    // Every shared chunk geometry/material and texture disposed EXACTLY once by GameEngine
+    for (const c of sharedCounts.values()) assert.equal(c, 1);
+    for (const c of textureCounts.values()) assert.equal(c, 1);
+
+    assert.equal(soundDisposes, 1);
+    assert.equal(renderListsDisposes, 1);
+    assert.equal(rendererDisposes, 1);
+
+    // Module-cached coin resources stay alive safely for any other active instance / remount
+    for (const c of coinCounts.values()) assert.equal(c, 0);
+  } finally {
+    for (const { res, orig } of coinRestore) {
+      res.dispose = orig;
+    }
+    (globalThis as { window?: unknown }).window = prevWindow;
+    (globalThis as { cancelAnimationFrame?: unknown }).cancelAnimationFrame = prevCancelRaf;
   }
 });

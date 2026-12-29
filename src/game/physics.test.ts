@@ -572,5 +572,313 @@ test('checkObstacleSwept prevents tunnelling across thin wires, solid obstacles,
   );
 });
 
+test('checkObstacleSwept detects exact rounded-AABB corner grazing hits and misses without sampling gaps', () => {
+  const r = WORLD.PLAYER_RADIUS;
+  const box: ObstacleBox = {
+    id: 2001,
+    kind: 'gantry',
+    center: { x: 0, y: 16, z: -40 },
+    halfExtents: { x: 2, y: 2, z: 2 },
+  };
 
+  // Very long diagonal segment sweeping past the +X/+Y corner (2, 2) in Z=0 plane:
+  // Closest point is midpoint (2 + c, 2 + c), at distance c * sqrt(2) from corner (2, 2).
+  // Choose d = r - 0.004 (penetrates rounded corner by only 4mm!) -> MUST HIT even on a 62m segment!
+  const hitD = r - 0.004;
+  const hitOffset = hitD / Math.SQRT2;
+  assert.equal(
+    checkObstacleSwept(
+      { x: 2 + hitOffset - 22, y: 18 + hitOffset + 22, z: -40 },
+      { x: 2 + hitOffset + 22, y: 18 + hitOffset - 22, z: -40 },
+      r,
+      box,
+    ),
+    'hit',
+    '4mm grazing clip across rounded corner on a ~62m segment must register hit',
+  );
 
+  // Move outward by just 1cm past playerRadius -> must NOT hit (returns near-miss)
+  const missD = r + 0.01;
+  const missOffset = missD / Math.SQRT2;
+  assert.equal(
+    checkObstacleSwept(
+      { x: 2 + missOffset - 22, y: 18 + missOffset + 22, z: -40 },
+      { x: 2 + missOffset + 22, y: 18 + missOffset - 22, z: -40 },
+      r,
+      box,
+    ),
+    'near-miss',
+    '1cm clearance outside rounded corner must return near-miss, never false hit',
+  );
+
+  // Exact grazing just inside vs just outside near-miss rounded corner
+  const nearR = r + WORLD.NEAR_MISS_MARGIN;
+  const nearHitOffset = (nearR - 0.004) / Math.SQRT2;
+  assert.equal(
+    checkObstacleSwept(
+      { x: 2 + nearHitOffset - 22, y: 18 + nearHitOffset + 22, z: -40 },
+      { x: 2 + nearHitOffset + 22, y: 18 + nearHitOffset - 22, z: -40 },
+      r,
+      box,
+    ),
+    'near-miss',
+    '4mm graze inside rounded near-miss boundary on a ~62m segment must register near-miss',
+  );
+  const nearMissOffset = (nearR + 0.01) / Math.SQRT2;
+  assert.equal(
+    checkObstacleSwept(
+      { x: 2 + nearMissOffset - 22, y: 18 + nearMissOffset + 22, z: -40 },
+      { x: 2 + nearMissOffset + 22, y: 18 + nearMissOffset - 22, z: -40 },
+      r,
+      box,
+    ),
+    'none',
+    '1cm clearance outside rounded near-miss boundary must return none',
+  );
+
+  // Near-miss Z window boundary: passing strictly behind -hz - 2.5 or strictly ahead of hz + 1.0 returns none
+  assert.equal(
+    checkObstacleSwept(
+      { x: 0, y: 16, z: -36.5 },
+      { x: 0, y: 16, z: -32 },
+      r,
+      box,
+    ),
+    'none',
+    'Segment touching only the outer edge of the near-miss Z window must return none',
+  );
+
+  // Grazing moving drone: player moves along -Z while drone sweeps across X so relative segment clips +X/+Z corner by 5mm
+  const drone: ObstacleBox = {
+    id: 2002,
+    kind: 'drone',
+    center: { x: -10, y: 18, z: -40 }, // moved from +10 -> -10
+    halfExtents: { x: 2, y: 1, z: 1.5 },
+    moving: true,
+  };
+  // Local prev = (-10, 0, +10), local curr = (+10, 0, -10). Closest point to corner (2, 0, 1.5) sits right on line x + z = 0...
+  // Shift player Z so line passes within r - 0.005 of corner (2, 0, 1.5): x + z = 3.5 - (r - 0.005)*sqrt(2)
+  const droneHitD = r - 0.005;
+  const shift = 3.5 - droneHitD * Math.SQRT2;
+  assert.equal(
+    checkObstacleSwept(
+      { x: 0, y: 18, z: -40 + 10 + shift },
+      { x: 0, y: 18, z: -40 - 10 + shift },
+      r,
+      drone,
+      10,
+    ),
+    'hit',
+    '5mm relative corner graze on moving drone must register hit',
+  );
+  // Shift slightly outward past hit radius: must NOT hit
+  const shiftClear = 3.5 + (r + 0.02) * Math.SQRT2;
+  assert.equal(
+    checkObstacleSwept(
+      { x: 0, y: 18, z: -40 + 10 + shiftClear },
+      { x: 0, y: 18, z: -40 - 10 + shiftClear },
+      r,
+      drone,
+      10,
+    ),
+    'near-miss',
+    'Moving drone clearing corner by 2cm must not false-hit',
+  );
+});
+
+test('checkObstacleSwept handles all portal aperture boundaries, diagonals, outside entries, and high-speed crossings', () => {
+  const r = WORLD.PLAYER_RADIUS;
+  const portal: ObstacleBox = {
+    id: 3001,
+    kind: 'portal',
+    center: { x: 2, y: 20, z: -80 },
+    halfExtents: { x: WORLD.CANYON_HALF_WIDTH + 3.2, y: 18.0, z: 1.8 },
+    portalHole: { halfW: 6.2, halfH: 5.4 },
+  };
+  const safeX = portal.portalHole!.halfW - r * 0.35;
+  const safeY = portal.portalHole!.halfH - r * 0.35;
+  const outerX = portal.halfExtents.x + r;
+  const outerY = portal.halfExtents.y + r;
+
+  // 1. Passing straight through the center
+  assert.equal(
+    checkObstacleSwept({ x: 2, y: 20, z: -60 }, { x: 2, y: 20, z: -100 }, r, portal),
+    'none',
+    'Straight crossing through portal center must be safe',
+  );
+
+  // 2. Close to left and right aperture boundaries (just inside -> safe, just outside -> hit)
+  assert.equal(
+    checkObstacleSwept(
+      { x: 2 - (safeX - 0.05), y: 20, z: -72 },
+      { x: 2 - (safeX - 0.05), y: 20, z: -88 },
+      r,
+      portal,
+    ),
+    'none',
+    'Just inside left aperture edge must stay safe',
+  );
+  assert.equal(
+    checkObstacleSwept(
+      { x: 2 - (safeX + 0.05), y: 20, z: -72 },
+      { x: 2 - (safeX + 0.05), y: 20, z: -88 },
+      r,
+      portal,
+    ),
+    'hit',
+    'Just outside left aperture edge must register hit',
+  );
+  assert.equal(
+    checkObstacleSwept(
+      { x: 2 + (safeX - 0.05), y: 20, z: -72 },
+      { x: 2 + (safeX - 0.05), y: 20, z: -88 },
+      r,
+      portal,
+    ),
+    'none',
+    'Just inside right aperture edge must stay safe',
+  );
+  assert.equal(
+    checkObstacleSwept(
+      { x: 2 + (safeX + 0.05), y: 20, z: -72 },
+      { x: 2 + (safeX + 0.05), y: 20, z: -88 },
+      r,
+      portal,
+    ),
+    'hit',
+    'Just outside right aperture edge must register hit',
+  );
+
+  // 3. Close to top and bottom aperture boundaries (just inside -> safe, just outside -> hit)
+  assert.equal(
+    checkObstacleSwept(
+      { x: 2, y: 20 + (safeY - 0.05), z: -72 },
+      { x: 2, y: 20 + (safeY - 0.05), z: -88 },
+      r,
+      portal,
+    ),
+    'none',
+    'Just inside top aperture edge must stay safe',
+  );
+  assert.equal(
+    checkObstacleSwept(
+      { x: 2, y: 20 + (safeY + 0.05), z: -72 },
+      { x: 2, y: 20 + (safeY + 0.05), z: -88 },
+      r,
+      portal,
+    ),
+    'hit',
+    'Just outside top aperture edge must register hit',
+  );
+  assert.equal(
+    checkObstacleSwept(
+      { x: 2, y: 20 - (safeY - 0.05), z: -72 },
+      { x: 2, y: 20 - (safeY - 0.05), z: -88 },
+      r,
+      portal,
+    ),
+    'none',
+    'Just inside bottom aperture edge must stay safe',
+  );
+  assert.equal(
+    checkObstacleSwept(
+      { x: 2, y: 20 - (safeY + 0.05), z: -72 },
+      { x: 2, y: 20 - (safeY + 0.05), z: -88 },
+      r,
+      portal,
+    ),
+    'hit',
+    'Just outside bottom aperture edge must register hit',
+  );
+
+  // 4. Diagonal movement safely through the opening
+  assert.equal(
+    checkObstacleSwept(
+      { x: 2 - 4.0, y: 20 - 3.0, z: -77.5 },
+      { x: 2 + 4.0, y: 20 + 3.0, z: -82.5 },
+      r,
+      portal,
+    ),
+    'none',
+    'Diagonal movement staying inside aperture across Z-slab must be safe',
+  );
+
+  // 5. Diagonal movement that clips the frame corner while passing Z-slab
+  assert.equal(
+    checkObstacleSwept(
+      { x: 2 + 1.0, y: 20 + 1.0, z: -77.5 },
+      { x: 2 + safeX + 1.5, y: 20 + safeY + 1.5, z: -82.5 },
+      r,
+      portal,
+    ),
+    'hit',
+    'Diagonal movement exiting through the portal frame corner must register hit',
+  );
+
+  // 6. Entering the opening from outside the portal wall bounds:
+  // (a) Steep diagonal in Z that reaches center well before the portal Z-slab -> safe
+  assert.equal(
+    checkObstacleSwept(
+      { x: 2 + outerX + 8, y: 20, z: -40 },
+      { x: 2, y: 20, z: -80 },
+      r,
+      portal,
+    ),
+    'none',
+    'Approaching from outside wall X bounds into the opening clear of the Z-slab must stay safe',
+  );
+  // (b) Entering horizontally from outside the outer wall directly into the hole inside the Z-slab -> cuts through solid frame -> hit!
+  assert.equal(
+    checkObstacleSwept(
+      { x: 2 + outerX + 4, y: 20, z: -80 },
+      { x: 2, y: 20, z: -80 },
+      r,
+      portal,
+    ),
+    'hit',
+    'Cutting laterally from outside wall bounds into the hole at portal Z must hit the solid frame',
+  );
+  // (c) Passing completely outside the outer portal wall bounds -> safe
+  assert.equal(
+    checkObstacleSwept(
+      { x: 2 + outerX + 2, y: 20, z: -70 },
+      { x: 2 + outerX + 2, y: 20, z: -90 },
+      r,
+      portal,
+    ),
+    'none',
+    'Bypassing completely outside outer X bounds must stay safe',
+  );
+  assert.equal(
+    checkObstacleSwept(
+      { x: 2, y: 20 + outerY + 2, z: -70 },
+      { x: 2, y: 20 + outerY + 2, z: -90 },
+      r,
+      portal,
+    ),
+    'none',
+    'Flying completely over outer Y bounds must stay safe',
+  );
+
+  // 7. High-speed crossing with both X and Y changing rapidly across a huge Z step
+  assert.equal(
+    checkObstacleSwept(
+      { x: 2 - 20, y: 20 + 18, z: -50 },
+      { x: 2 + 20, y: 20 - 18, z: -110 },
+      r,
+      portal,
+    ),
+    'none',
+    'High-speed diagonal X+Y crossing whose Z-slab segment stays inside the aperture must stay safe',
+  );
+  assert.equal(
+    checkObstacleSwept(
+      { x: 2 - 20, y: 20 + 18, z: -50 },
+      { x: 2 + 20, y: 20 + 12, z: -110 },
+      r,
+      portal,
+    ),
+    'hit',
+    'High-speed diagonal X+Y crossing hitting the upper wall frame must register hit',
+  );
+});

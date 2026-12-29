@@ -556,7 +556,14 @@ export function checkObstacleProximity(
   return 'none';
 }
 
-function segmentAabbInterval(
+// Module-scoped scratch buffers for zero-allocation swept collision tests (synchronous, non-recursive)
+const _sweepKnots = new Float64Array(8);
+let _spanMin = 0;
+let _spanMax = 1;
+let _bestDistSq = Infinity;
+let _bestT = 0;
+
+function clipSegmentToAabb(
   p0x: number,
   p0y: number,
   p0z: number,
@@ -566,13 +573,15 @@ function segmentAabbInterval(
   hx: number,
   hy: number,
   hz: number,
-): [number, number] | null {
-  let tMin = 0;
-  let tMax = 1;
+  tStart: number,
+  tEnd: number,
+): boolean {
+  let tMin = tStart;
+  let tMax = tEnd;
 
   // X slab
   if (Math.abs(dx) < 1e-8) {
-    if (p0x < -hx || p0x > hx) return null;
+    if (p0x < -hx || p0x > hx) return false;
   } else {
     const inv = 1 / dx;
     let t1 = (-hx - p0x) * inv;
@@ -584,12 +593,12 @@ function segmentAabbInterval(
     }
     if (t1 > tMin) tMin = t1;
     if (t2 < tMax) tMax = t2;
-    if (tMin > tMax) return null;
+    if (tMin > tMax) return false;
   }
 
   // Y slab
   if (Math.abs(dy) < 1e-8) {
-    if (p0y < -hy || p0y > hy) return null;
+    if (p0y < -hy || p0y > hy) return false;
   } else {
     const inv = 1 / dy;
     let t1 = (-hy - p0y) * inv;
@@ -601,12 +610,12 @@ function segmentAabbInterval(
     }
     if (t1 > tMin) tMin = t1;
     if (t2 < tMax) tMax = t2;
-    if (tMin > tMax) return null;
+    if (tMin > tMax) return false;
   }
 
   // Z slab
   if (Math.abs(dz) < 1e-8) {
-    if (p0z < -hz || p0z > hz) return null;
+    if (p0z < -hz || p0z > hz) return false;
   } else {
     const inv = 1 / dz;
     let t1 = (-hz - p0z) * inv;
@@ -618,10 +627,12 @@ function segmentAabbInterval(
     }
     if (t1 > tMin) tMin = t1;
     if (t2 < tMax) tMax = t2;
-    if (tMin > tMax) return null;
+    if (tMin > tMax) return false;
   }
 
-  return [tMin, tMax];
+  _spanMin = tMin;
+  _spanMax = tMax;
+  return true;
 }
 
 function pointToAabbDistSq(
@@ -639,9 +650,135 @@ function pointToAabbDistSq(
 }
 
 /**
- * Zero-allocation swept collision test from prevPlayerPos -> currPlayerPos
+ * Exact minimum squared distance from segment P(t) = p0 + d * t (t in [tStart, tEnd])
+ * to the axis-aligned box [-hx, hx] x [-hy, hy] x [-hz, hz].
+ *
+ * Because f(t) = sum_i max(|p0_i + d_i*t| - h_i, 0)^2 is piecewise quadratic
+ * with at most 2 breakpoints per axis (where |p0_i + d_i*t| = h_i), evaluating
+ * the exact vertex minimum on each sub-interval yields the true global minimum
+ * with zero heap allocations and no missed grazing corners.
+ * Writes results into module-scoped _bestDistSq and _bestT.
+ */
+function solveMinSegmentToAabbDistSq(
+  p0x: number,
+  p0y: number,
+  p0z: number,
+  dx: number,
+  dy: number,
+  dz: number,
+  hx: number,
+  hy: number,
+  hz: number,
+  tStart: number,
+  tEnd: number,
+): void {
+  let k = 0;
+  _sweepKnots[k++] = tStart;
+  _sweepKnots[k++] = tEnd;
+
+  if (Math.abs(dx) >= 1e-8) {
+    const inv = 1 / dx;
+    const t1 = (-hx - p0x) * inv;
+    if (t1 > tStart && t1 < tEnd) _sweepKnots[k++] = t1;
+    const t2 = (hx - p0x) * inv;
+    if (t2 > tStart && t2 < tEnd) _sweepKnots[k++] = t2;
+  }
+  if (Math.abs(dy) >= 1e-8) {
+    const inv = 1 / dy;
+    const t1 = (-hy - p0y) * inv;
+    if (t1 > tStart && t1 < tEnd) _sweepKnots[k++] = t1;
+    const t2 = (hy - p0y) * inv;
+    if (t2 > tStart && t2 < tEnd) _sweepKnots[k++] = t2;
+  }
+  if (Math.abs(dz) >= 1e-8) {
+    const inv = 1 / dz;
+    const t1 = (-hz - p0z) * inv;
+    if (t1 > tStart && t1 < tEnd) _sweepKnots[k++] = t1;
+    const t2 = (hz - p0z) * inv;
+    if (t2 > tStart && t2 < tEnd) _sweepKnots[k++] = t2;
+  }
+
+  // Insertion sort (k <= 8)
+  for (let i = 1; i < k; i++) {
+    const v = _sweepKnots[i];
+    let j = i - 1;
+    while (j >= 0 && _sweepKnots[j] > v) {
+      _sweepKnots[j + 1] = _sweepKnots[j];
+      j--;
+    }
+    _sweepKnots[j + 1] = v;
+  }
+
+  let bestDistSq = pointToAabbDistSq(
+    p0x + dx * tStart,
+    p0y + dy * tStart,
+    p0z + dz * tStart,
+    hx,
+    hy,
+    hz,
+  );
+  let bestT = tStart;
+
+  for (let i = 0; i < k - 1; i++) {
+    const u = _sweepKnots[i];
+    const v = _sweepKnots[i + 1];
+    if (v - u <= 1e-12) continue;
+
+    const mid = (u + v) * 0.5;
+    let quadA = 0;
+    let quadB = 0;
+
+    const mx = p0x + dx * mid;
+    if (mx > hx) {
+      quadA += dx * dx;
+      quadB += (p0x - hx) * dx;
+    } else if (mx < -hx) {
+      quadA += dx * dx;
+      quadB += (p0x + hx) * dx;
+    }
+
+    const my = p0y + dy * mid;
+    if (my > hy) {
+      quadA += dy * dy;
+      quadB += (p0y - hy) * dy;
+    } else if (my < -hy) {
+      quadA += dy * dy;
+      quadB += (p0y + hy) * dy;
+    }
+
+    const mz = p0z + dz * mid;
+    if (mz > hz) {
+      quadA += dz * dz;
+      quadB += (p0z - hz) * dz;
+    } else if (mz < -hz) {
+      quadA += dz * dz;
+      quadB += (p0z + hz) * dz;
+    }
+
+    const tStar = quadA > 1e-12 ? clamp(-quadB / quadA, u, v) : u;
+    const dSq = pointToAabbDistSq(
+      p0x + dx * tStar,
+      p0y + dy * tStar,
+      p0z + dz * tStar,
+      hx,
+      hy,
+      hz,
+    );
+    if (dSq < bestDistSq) {
+      bestDistSq = dSq;
+      bestT = tStar;
+    }
+  }
+
+  _bestDistSq = bestDistSq;
+  _bestT = bestT;
+}
+
+/**
+ * Zero-allocation exact swept collision test from prevPlayerPos -> currPlayerPos
  * evaluated in the obstacle's local frame (supports moving obstacles along X
- * via prevObsCenterX). Preserves exact sphere-vs-AABB, portal aperture, and
+ * via prevObsCenterX). Uses exact segment-vs-rounded-AABB minimization (no
+ * fixed-count sampling) and preserves sphere-vs-AABB, portal aperture, and
  * near-miss tolerances from checkObstacleProximity().
  */
 export function checkObstacleSwept(
@@ -667,21 +804,12 @@ export function checkObstacleSwept(
   // Hollow portal wall: exact Z-slab interval + convex center-hole check
   if (obs.portalHole) {
     const hz = obs.halfExtents.z + playerRadius * 0.85;
-    const zSpan = segmentAabbInterval(
-      0,
-      0,
-      p0z,
-      0,
-      0,
-      dz,
-      1,
-      1,
-      hz,
-    );
-    if (!zSpan) return 'none';
+    if (!clipSegmentToAabb(0, 0, p0z, 0, 0, dz, 1, 1, hz, 0, 1)) {
+      return 'none';
+    }
 
-    const t0 = zSpan[0];
-    const t1 = zSpan[1];
+    const t0 = _spanMin;
+    const t1 = _spanMax;
     const safeX = obs.portalHole.halfW - playerRadius * 0.35;
     const safeY = obs.portalHole.halfH - playerRadius * 0.35;
     const outerX = obs.halfExtents.x + playerRadius;
@@ -692,93 +820,91 @@ export function checkObstacleSwept(
     const e1x = p0x + dx * t1;
     const e1y = p0y + dy * t1;
 
-    // By convexity, if both endpoints inside the Z-slab lie inside the opening, the entire crossing is clear
+    // By convexity, if both endpoints inside the Z-slab lie strictly inside the opening, the entire crossing is clear
     const inHole0 = Math.abs(e0x) < safeX && Math.abs(e0y) < safeY;
     const inHole1 = Math.abs(e1x) < safeX && Math.abs(e1y) < safeY;
     if (inHole0 && inHole1) return 'none';
 
     // Check whether the XY sub-segment within [t0, t1] intersects the outer portal wall frame
-    const subSpan = segmentAabbInterval(
-      e0x,
-      e0y,
-      0,
-      e1x - e0x,
-      e1y - e0y,
-      0,
-      outerX,
-      outerY,
-      1,
-    );
-    return subSpan ? 'hit' : 'none';
+    return clipSegmentToAabb(e0x, e0y, 0, e1x - e0x, e1y - e0y, 0, outerX, outerY, 1, 0, 1)
+      ? 'hit'
+      : 'none';
   }
 
   const hx = obs.halfExtents.x;
   const hy = obs.halfExtents.y;
   const hz = obs.halfExtents.z;
 
-  // 1. Broad exact AABB slab check expanded by playerRadius for solid hit
-  const hitSpan = segmentAabbInterval(
-    p0x,
-    p0y,
-    p0z,
-    dx,
-    dy,
-    dz,
-    hx + playerRadius,
-    hy + playerRadius,
-    hz + playerRadius,
-  );
-  if (hitSpan) {
-    const t0 = hitSpan[0];
-    const t1 = hitSpan[1];
-    const segLen = Math.sqrt(dx * dx + dy * dy + dz * dz);
-    const subLen = (t1 - t0) * segLen;
-    const steps = Math.max(2, Math.min(12, Math.ceil(subLen / 0.35)));
-    const rSq = playerRadius * playerRadius;
-    for (let i = 0; i <= steps; i++) {
-      const t = t0 + ((t1 - t0) * i) / steps;
-      const sx = p0x + dx * t;
-      const sy = p0y + dy * t;
-      const sz = p0z + dz * t;
-      if (pointToAabbDistSq(sx, sy, sz, hx, hy, hz) <= rSq) {
-        return 'hit';
-      }
-    }
-  }
-
-  // 2. Near-miss sweep check (preserves exact margin and Z window of checkObstacleProximity)
-  if (!obs.nearMissed) {
-    const nearMargin = playerRadius + WORLD.NEAR_MISS_MARGIN;
-    const nearSpan = segmentAabbInterval(
+  // 1. Exact segment-vs-rounded-AABB solid collision check
+  if (
+    clipSegmentToAabb(
       p0x,
       p0y,
       p0z,
       dx,
       dy,
       dz,
-      hx + nearMargin,
-      hy + nearMargin,
-      hz + nearMargin,
-    );
-    if (nearSpan) {
-      const t0 = nearSpan[0];
-      const t1 = nearSpan[1];
-      const nearSq = nearMargin * nearMargin;
-      const segLen = Math.sqrt(dx * dx + dy * dy + dz * dz);
-      const subLen = (t1 - t0) * segLen;
-      const steps = Math.max(2, Math.min(10, Math.ceil(subLen / 0.55)));
+      hx + playerRadius,
+      hy + playerRadius,
+      hz + playerRadius,
+      0,
+      1,
+    )
+  ) {
+    solveMinSegmentToAabbDistSq(p0x, p0y, p0z, dx, dy, dz, hx, hy, hz, _spanMin, _spanMax);
+    if (_bestDistSq <= playerRadius * playerRadius) {
+      return 'hit';
+    }
+  }
+
+  // 2. Exact segment-vs-rounded-AABB near-miss check inside the open Z window (-hz - 2.5, hz + 1.0)
+  if (!obs.nearMissed) {
+    const nearMargin = playerRadius + WORLD.NEAR_MISS_MARGIN;
+    if (
+      clipSegmentToAabb(
+        p0x,
+        p0y,
+        p0z,
+        dx,
+        dy,
+        dz,
+        hx + nearMargin,
+        hy + nearMargin,
+        hz + nearMargin,
+        0,
+        1,
+      )
+    ) {
       const zMinWindow = -hz - 2.5;
       const zMaxWindow = hz + 1.0;
-      for (let i = 0; i <= steps; i++) {
-        const t = t0 + ((t1 - t0) * i) / steps;
-        const sz = p0z + dz * t;
-        if (sz < zMaxWindow && sz > zMinWindow) {
-          const sx = p0x + dx * t;
-          const sy = p0y + dy * t;
-          if (pointToAabbDistSq(sx, sy, sz, hx, hy, hz) <= nearSq) {
-            return 'near-miss';
-          }
+      let w0 = _spanMin;
+      let w1 = _spanMax;
+
+      // Clip to the near-miss Z window
+      if (Math.abs(dz) < 1e-8) {
+        if (p0z <= zMinWindow || p0z >= zMaxWindow) return 'none';
+      } else {
+        const inv = 1 / dz;
+        let t1 = (zMinWindow - p0z) * inv;
+        let t2 = (zMaxWindow - p0z) * inv;
+        if (t1 > t2) {
+          const tmp = t1;
+          t1 = t2;
+          t2 = tmp;
         }
+        if (t1 > w0) w0 = t1;
+        if (t2 < w1) w1 = t2;
+        if (w0 > w1) return 'none';
+      }
+
+      solveMinSegmentToAabbDistSq(p0x, p0y, p0z, dx, dy, dz, hx, hy, hz, w0, w1);
+      const nearSq = nearMargin * nearMargin;
+      const sz = p0z + dz * _bestT;
+      if (
+        _bestDistSq <= nearSq &&
+        ((_bestDistSq < nearSq && w0 < w1) || (sz > zMinWindow && sz < zMaxWindow))
+      ) {
+        return 'near-miss';
       }
     }
   }

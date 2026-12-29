@@ -2710,6 +2710,7 @@ export class GameEngine {
   }
 
   public dispose(): void {
+    if (this.disposed) return;
     this.disposed = true;
     cancelAnimationFrame(this.frameId);
     window.clearTimeout(this.frameId);
@@ -2720,10 +2721,13 @@ export class GameEngine {
     this.clearMissiles();
     this.currentLockedAnchor = null;
     disposeObjectResources(this.scene);
+    this.sunLight?.dispose();
     this.envRT?.dispose();
     this.envRT = null;
     this.scene.environment = null;
     this.cloudMat?.dispose();
+    this.cloudItems = [];
+    this.windStreaks = [];
     [
       this.sharedRoadGeo,
       this.sharedLampPoleGeo,
