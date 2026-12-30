@@ -11,15 +11,32 @@
   #root {
     width: 100%;
     height: 100%;
+    height: 100dvh;
     margin: 0;
     padding: 0;
     overflow: hidden;
+    overscroll-behavior: none;
     background-color: #2b4c73;
     font-family: var(--font-body);
     user-select: none;
     -webkit-user-select: none;
+    -webkit-tap-highlight-color: transparent;
     touch-action: none;
   }
+}
+
+.safe-area-hud {
+  padding-top: max(0.75rem, env(safe-area-inset-top));
+  padding-right: max(0.75rem, env(safe-area-inset-right));
+  padding-bottom: max(0.75rem, env(safe-area-inset-bottom));
+  padding-left: max(0.75rem, env(safe-area-inset-left));
+}
+
+.safe-area-title {
+  padding-top: max(1rem, env(safe-area-inset-top));
+  padding-right: max(1rem, env(safe-area-inset-right));
+  padding-bottom: max(1rem, env(safe-area-inset-bottom));
+  padding-left: max(1rem, env(safe-area-inset-left));
 }
 
 .font-display {
@@ -53,8 +70,55 @@
   animation: wind-rush 0.34s linear infinite;
 }
 
+@keyframes play-pulse {
+  0%, 100% {
+    transform: translateY(0) scale(1);
+  }
+  50% {
+    transform: translateY(-1px) scale(1.018);
+  }
+}
+
+.arcade-btn-play {
+  pointer-events: auto;
+  background: linear-gradient(180deg, #ff4747 0%, #dc2626 100%);
+  border: 3px solid #0f172a;
+  box-shadow: 0 5px 0 #7f1d1d, 0 10px 24px rgba(15, 23, 42, 0.45), inset 0 2px 0 rgba(255, 255, 255, 0.28);
+  transition: transform 110ms ease, box-shadow 110ms ease, filter 110ms ease;
+  animation: play-pulse 2.4s ease-in-out infinite;
+}
+
+.arcade-btn-play:hover {
+  filter: brightness(1.06);
+}
+
+.arcade-btn-play:active {
+  animation: none;
+  transform: translateY(3px) scale(0.985);
+  box-shadow: 0 2px 0 #7f1d1d, 0 4px 12px rgba(15, 23, 42, 0.4), inset 0 2px 0 rgba(255, 255, 255, 0.18);
+}
+
+.arcade-btn-secondary {
+  background-color: rgba(15, 23, 42, 0.84);
+  border: 2px solid #0f172a;
+  box-shadow: 0 3px 0 rgba(15, 23, 42, 0.9), inset 0 1px 0 rgba(248, 250, 252, 0.2);
+  transition: transform 100ms ease, box-shadow 100ms ease, background-color 120ms ease;
+}
+
+.arcade-btn-secondary:hover {
+  background-color: rgba(30, 41, 59, 0.92);
+}
+
+.arcade-btn-secondary:active {
+  transform: translateY(2px);
+  box-shadow: 0 1px 0 rgba(15, 23, 42, 0.9), inset 0 1px 0 rgba(248, 250, 252, 0.15);
+}
+
 @media (prefers-reduced-motion: reduce) {
   .speed-lines-overlay {
     display: none;
+  }
+  .arcade-btn-play {
+    animation: none;
   }
 }

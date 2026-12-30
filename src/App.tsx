@@ -1,19 +1,31 @@
 import { useEffect, useRef, useState } from 'react';
 import {
   AlertTriangle,
+  Crosshair,
   Eye,
+  Flame,
+  Hand,
   Heart,
+  Leaf,
+  Moon,
   Pause,
   Play,
   RotateCcw,
   Settings,
+  Smartphone,
+  Sparkles,
+  Sun,
+  Sunset,
+  Trophy,
   Volume2,
   VolumeX,
 } from 'lucide-react';
 import { CoinIcon, PowerUpIcon, TitleLockup } from './components/GameIcons';
 import { SettingsPanel } from './components/SettingsPanel';
 import { GameEngine, loadSavedSettings } from './game/GameEngine';
+import { requestTiltPermission } from './game/tilt';
 import {
+  ControlMode,
   DEFAULT_SETTINGS,
   GameMode,
   GameSettings,
@@ -56,6 +68,7 @@ export default function App() {
   );
   const [hud, setHud] = useState<HudSnapshot>(INITIAL_HUD);
   const [settingsOpen, setSettingsOpen] = useState(false);
+  const [tiltNotice, setTiltNotice] = useState<string | null>(null);
 
   useEffect(() => {
     const container = mountRef.current;
@@ -107,6 +120,42 @@ export default function App() {
 
   const handleToggleMute = () => {
     handleSettingsChange({ ...settings, muted: !settings.muted });
+  };
+
+  const handleSelectControlMode = async (mode: ControlMode) => {
+    if (mode === 'swipe') {
+      setTiltNotice(null);
+      handleSettingsChange({ ...settings, controlMode: 'swipe' });
+      return;
+    }
+
+    const perm = await requestTiltPermission();
+    if (perm === 'granted') {
+      setTiltNotice(null);
+      handleSettingsChange({ ...settings, controlMode: 'tilt' });
+    } else if (perm === 'denied') {
+      setTiltNotice('Motion permission denied — staying on Swipe.');
+      handleSettingsChange({ ...settings, controlMode: 'swipe' });
+    } else {
+      setTiltNotice('Tilt sensor is not available on this device.');
+      handleSettingsChange({ ...settings, controlMode: 'swipe' });
+    }
+  };
+
+  const handleStartRun = () => {
+    if (settings.controlMode === 'tilt') {
+      void requestTiltPermission().then((perm) => {
+        if (perm !== 'granted') {
+          setTiltNotice('Motion permission denied — staying on Swipe.');
+          handleSettingsChange({ ...settings, controlMode: 'swipe' });
+        }
+      });
+    }
+    engineRef.current?.startRun();
+  };
+
+  const handleCalibrateTilt = () => {
+    engineRef.current?.calibrateTilt(true);
   };
 
   const isTitle = hud.state === 'title';
@@ -173,10 +222,8 @@ export default function App() {
           aria-hidden="true"
         >
           <svg
-            width="44"
-            height="44"
             viewBox="0 0 44 44"
-            className="overflow-visible"
+            className="w-9 h-9 sm:w-11 sm:h-11 overflow-visible"
           >
             <polygon
               points="22,3 41,22 22,41 3,22"
@@ -198,7 +245,7 @@ export default function App() {
       {/* Red Target Mark on the player's plane showing where each rear missile will cross */}
       {isPlaying &&
         hud.missileWarning.targets.map((target) => {
-          const ringScale = Math.max(0.7, Math.min(1.45, 0.7 + target.distance / 70));
+          const ringScale = Math.max(0.65, Math.min(1.25, 0.65 + target.distance / 75));
           const strokeColor = target.threatClose ? '#ef4444' : '#fb923c';
           return (
             <div
@@ -211,9 +258,8 @@ export default function App() {
               aria-hidden="true"
             >
               <svg
-                width="68"
-                height="68"
                 viewBox="0 0 68 68"
+                className="w-12 h-12 sm:w-[64px] sm:h-[64px]"
                 style={{ transform: `scale(${ringScale})` }}
               >
                 <circle
@@ -232,7 +278,7 @@ export default function App() {
                 <line x1="52" y1="34" x2="66" y2="34" stroke={strokeColor} strokeWidth="2.8" />
               </svg>
               <div
-                className="text-center font-display text-xs font-bold hud-text-shadow tabular-nums -mt-1"
+                className="text-center font-display text-[11px] sm:text-xs font-bold hud-text-shadow tabular-nums -mt-1"
                 style={{ color: target.threatClose ? '#fecaca' : '#fed7aa' }}
               >
                 {target.distance}m
@@ -243,175 +289,249 @@ export default function App() {
 
       {/* TITLE SCREEN OVERLAY */}
       {isTitle && !settingsOpen && (
-        <main className="pointer-events-none fixed inset-0 z-20 flex flex-col justify-between p-6 md:p-10">
-          {/* Upper-left calm sky lockup + primary action */}
-          <div className="max-w-xl">
-            <TitleLockup />
+        <main className="pointer-events-none fixed inset-0 z-20 flex flex-col justify-between safe-area-title">
+          {/* Top Zone: Corner Utility Icons + Centered Logo floating over the open sky */}
+          <div className="w-full flex flex-col items-center">
+            <div className="w-full flex items-center justify-between gap-2 min-h-[42px]">
+              {/* Left: Trophy Best Score (if any) */}
+              {hud.bestScore > 0 ? (
+                <div
+                  className="pointer-events-auto flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-white shadow-lg"
+                  style={{
+                    backgroundColor: 'rgba(15, 23, 42, 0.78)',
+                    border: '2px solid rgba(251, 191, 36, 0.55)',
+                  }}
+                >
+                  <Trophy className="w-4 h-4 text-amber-300 shrink-0" />
+                  <span className="font-display text-sm font-bold text-amber-300 tabular-nums leading-none">
+                    {hud.bestScore.toLocaleString()}
+                  </span>
+                </div>
+              ) : (
+                <div className="w-10" aria-hidden="true" />
+              )}
 
-            <div className="mt-5 flex flex-wrap items-center gap-3 pointer-events-auto">
-              <button
-                type="button"
-                data-start="true"
-                onClick={() => engineRef.current?.startRun()}
-                className="flex items-center gap-2.5 px-8 py-3.5 rounded-lg bg-red-600 hover:bg-red-500 active:scale-[0.98] text-white font-display font-bold text-xl tracking-wide shadow-xl transition-all cursor-pointer whitespace-nowrap"
-                style={{ border: '2px solid #0f172a' }}
-              >
-                <Play className="w-5 h-5 fill-current" />
-                <span>Play</span>
-              </button>
-
-              <button
-                type="button"
-                onClick={() => setSettingsOpen(true)}
-                className="flex items-center gap-2 px-4 py-3.5 rounded-lg text-white font-semibold text-sm transition-colors cursor-pointer whitespace-nowrap hover:bg-slate-800/90"
-                style={{
-                  backgroundColor: 'rgba(15, 23, 42, 0.78)',
-                  border: '1px solid rgba(248, 250, 252, 0.25)',
-                }}
-              >
-                <Settings className="w-4 h-4" />
-                <span>Settings</span>
-              </button>
-
-              <button
-                type="button"
-                onClick={handleToggleMute}
-                aria-label={settings.muted ? 'Unmute audio' : 'Mute audio'}
-                className="w-12 h-12 flex items-center justify-center rounded-lg text-white transition-colors cursor-pointer hover:bg-slate-800/90"
-                style={{
-                  backgroundColor: 'rgba(15, 23, 42, 0.78)',
-                  border: '1px solid rgba(248, 250, 252, 0.25)',
-                }}
-              >
-                {settings.muted ? (
-                  <VolumeX className="w-5 h-5" />
-                ) : (
-                  <Volume2 className="w-5 h-5" />
-                )}
-              </button>
+              {/* Right: Crisp tactile Mute & Settings icon buttons */}
+              <div className="flex items-center gap-2 pointer-events-auto">
+                <button
+                  type="button"
+                  onClick={handleToggleMute}
+                  aria-label={settings.muted ? 'Unmute audio' : 'Mute audio'}
+                  className="arcade-btn-secondary w-11 h-11 flex items-center justify-center rounded-xl text-white cursor-pointer"
+                >
+                  {settings.muted ? (
+                    <VolumeX className="w-5 h-5" />
+                  ) : (
+                    <Volume2 className="w-5 h-5" />
+                  )}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setSettingsOpen(true)}
+                  aria-label="Settings"
+                  className="arcade-btn-secondary w-11 h-11 flex items-center justify-center rounded-xl text-white cursor-pointer"
+                >
+                  <Settings className="w-5 h-5" />
+                </button>
+              </div>
             </div>
 
-            {/* Clean unboxed metadata + mode & perspective segmented selectors */}
-            <div className="mt-5 flex flex-wrap items-center gap-3 pointer-events-auto">
-              <div className="flex items-center gap-1 p-1 rounded-lg" style={{ backgroundColor: 'rgba(15, 23, 42, 0.76)', border: '1px solid rgba(248, 250, 252, 0.2)' }}>
-                <button
-                  type="button"
-                  onClick={() => handleSettingsChange({ ...settings, mode: 'classic' })}
-                  className={`px-3 py-1.5 rounded-md text-xs font-semibold transition-colors cursor-pointer whitespace-nowrap ${
-                    settings.mode === 'classic'
-                      ? 'bg-red-600 text-white'
-                      : 'text-slate-200 hover:text-white'
-                  }`}
+            <div className="mt-1 sm:mt-2 w-full flex justify-center">
+              <TitleLockup />
+            </div>
+          </div>
+
+          {/* Center stays wide-open so the live swinging hero owns the frame */}
+
+          {/* Bottom Thumb Zone: Big tactile PLAY CTA + symmetrical quick-toggles */}
+          <div className="w-full max-w-[330px] [@media(max-height:500px)]:max-w-[820px] mx-auto flex flex-col items-center gap-2 [@media(max-height:500px)]:gap-1.5 pb-1 [@media(max-height:500px)]:pb-0">
+            <button
+              type="button"
+              data-start="true"
+              onClick={handleStartRun}
+              className="arcade-btn-play w-full [@media(max-height:500px)]:max-w-[230px] flex items-center justify-center gap-3 py-3.5 [@media(max-height:500px)]:py-2 px-8 rounded-2xl text-white font-display font-bold italic text-2xl [@media(max-height:500px)]:text-xl tracking-wider uppercase cursor-pointer"
+            >
+              <Play className="w-6 h-6 [@media(max-height:500px)]:w-5 [@media(max-height:500px)]:h-5 fill-current" />
+              <span>Play</span>
+            </button>
+
+            <div className="w-full flex flex-col [@media(max-height:500px)]:flex-row [@media(max-height:500px)]:items-stretch [@media(max-height:500px)]:justify-center gap-2 [@media(max-height:500px)]:gap-1.5 pointer-events-auto">
+              {/* Symmetrical 2-column quick switches: Mode & Camera */}
+              <div className="w-full [@media(max-height:500px)]:w-auto [@media(max-height:500px)]:flex [@media(max-height:500px)]:gap-1.5 grid grid-cols-2 gap-2">
+                <div
+                  className="grid grid-cols-2 [@media(max-height:500px)]:flex gap-1 p-1 rounded-xl shadow-lg"
+                  style={{
+                    backgroundColor: 'rgba(15, 23, 42, 0.82)',
+                    border: '2px solid rgba(15, 23, 42, 0.95)',
+                  }}
+                  role="group"
+                  aria-label="Game mode"
                 >
-                  Classic
-                </button>
-                <button
-                  type="button"
-                  onClick={() => handleSettingsChange({ ...settings, mode: 'chill' })}
-                  className={`px-3 py-1.5 rounded-md text-xs font-semibold transition-colors cursor-pointer whitespace-nowrap ${
-                    settings.mode === 'chill'
-                      ? 'bg-emerald-500 text-slate-950'
-                      : 'text-slate-200 hover:text-white'
-                  }`}
+                  <button
+                    type="button"
+                    onClick={() => handleSettingsChange({ ...settings, mode: 'classic' })}
+                    className={`flex items-center justify-center gap-1 py-2 [@media(max-height:500px)]:py-1.5 px-1.5 [@media(max-height:500px)]:px-2.5 rounded-lg text-[11px] font-display font-bold uppercase tracking-wide transition-all cursor-pointer whitespace-nowrap ${
+                      settings.mode === 'classic'
+                        ? 'bg-red-500 text-white shadow-[inset_0_-2px_0_rgba(127,29,29,0.7)]'
+                        : 'text-slate-300 hover:text-white'
+                    }`}
+                  >
+                    <Flame className="w-3.5 h-3.5 shrink-0" />
+                    <span>Classic</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => handleSettingsChange({ ...settings, mode: 'chill' })}
+                    className={`flex items-center justify-center gap-1 py-2 [@media(max-height:500px)]:py-1.5 px-1.5 [@media(max-height:500px)]:px-2.5 rounded-lg text-[11px] font-display font-bold uppercase tracking-wide transition-all cursor-pointer whitespace-nowrap ${
+                      settings.mode === 'chill'
+                        ? 'bg-emerald-400 text-slate-950 shadow-[inset_0_-2px_0_rgba(6,95,70,0.45)]'
+                        : 'text-slate-300 hover:text-white'
+                    }`}
+                  >
+                    <Leaf className="w-3.5 h-3.5 shrink-0" />
+                    <span>Chill</span>
+                  </button>
+                </div>
+
+                <div
+                  className="grid grid-cols-2 [@media(max-height:500px)]:flex gap-1 p-1 rounded-xl shadow-lg"
+                  style={{
+                    backgroundColor: 'rgba(15, 23, 42, 0.82)',
+                    border: '2px solid rgba(15, 23, 42, 0.95)',
+                  }}
+                  role="group"
+                  aria-label="Camera perspective"
                 >
-                  Chill Mode
-                </button>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      handleSettingsChange({ ...settings, perspective: 'third-person' })
+                    }
+                    className={`flex items-center justify-center gap-1 py-2 [@media(max-height:500px)]:py-1.5 px-1.5 [@media(max-height:500px)]:px-2.5 rounded-lg text-[11px] font-display font-bold uppercase tracking-wide transition-all cursor-pointer whitespace-nowrap ${
+                      settings.perspective === 'third-person'
+                        ? 'bg-amber-400 text-slate-950 shadow-[inset_0_-2px_0_rgba(146,64,14,0.45)]'
+                        : 'text-slate-300 hover:text-white'
+                    }`}
+                  >
+                    <span>3rd POV</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      handleSettingsChange({ ...settings, perspective: 'first-person' })
+                    }
+                    className={`flex items-center justify-center gap-1 py-2 [@media(max-height:500px)]:py-1.5 px-1.5 [@media(max-height:500px)]:px-2.5 rounded-lg text-[11px] font-display font-bold uppercase tracking-wide transition-all cursor-pointer whitespace-nowrap ${
+                      settings.perspective === 'first-person'
+                        ? 'bg-amber-400 text-slate-950 shadow-[inset_0_-2px_0_rgba(146,64,14,0.45)]'
+                        : 'text-slate-300 hover:text-white'
+                    }`}
+                  >
+                    <span>1st POV</span>
+                  </button>
+                </div>
               </div>
 
-              <div className="flex items-center gap-1 p-1 rounded-lg" style={{ backgroundColor: 'rgba(15, 23, 42, 0.76)', border: '1px solid rgba(248, 250, 252, 0.2)' }}>
-                <button
-                  type="button"
-                  onClick={() =>
-                    handleSettingsChange({ ...settings, perspective: 'third-person' })
-                  }
-                  className={`px-3 py-1.5 rounded-md text-xs font-semibold transition-colors cursor-pointer whitespace-nowrap ${
-                    settings.perspective === 'third-person'
-                      ? 'bg-amber-400 text-slate-950'
-                      : 'text-slate-200 hover:text-white'
-                  }`}
-                >
-                  3rd Person
-                </button>
-                <button
-                  type="button"
-                  onClick={() =>
-                    handleSettingsChange({ ...settings, perspective: 'first-person' })
-                  }
-                  className={`px-3 py-1.5 rounded-md text-xs font-semibold transition-colors cursor-pointer whitespace-nowrap ${
-                    settings.perspective === 'first-person'
-                      ? 'bg-amber-400 text-slate-950'
-                      : 'text-slate-200 hover:text-white'
-                  }`}
-                >
-                  1st Person
-                </button>
-              </div>
-
+              {/* Symmetrical Swipe vs Tilt control toggle */}
               <div
-                className="flex items-center gap-1 p-1 rounded-lg"
-                style={{ backgroundColor: 'rgba(15, 23, 42, 0.76)', border: '1px solid rgba(248, 250, 252, 0.2)' }}
+                className="w-full [@media(max-height:500px)]:w-auto [@media(max-height:500px)]:flex [@media(max-height:500px)]:shrink-0 grid grid-cols-2 gap-1 p-1 rounded-xl shadow-lg"
+                style={{
+                  backgroundColor: 'rgba(15, 23, 42, 0.82)',
+                  border: '2px solid rgba(15, 23, 42, 0.95)',
+                }}
+                role="group"
+                aria-label="Steering controls"
+              >
+                <button
+                  type="button"
+                  onClick={() => void handleSelectControlMode('swipe')}
+                  className={`flex items-center justify-center gap-1 py-1.5 px-2 [@media(max-height:500px)]:px-2.5 rounded-lg text-[11px] font-display font-bold uppercase tracking-wide transition-all cursor-pointer whitespace-nowrap ${
+                    settings.controlMode === 'swipe'
+                      ? 'bg-sky-400 text-slate-950 shadow-[inset_0_-2px_0_rgba(12,74,110,0.45)]'
+                      : 'text-slate-300 hover:text-white'
+                  }`}
+                >
+                  <Hand className="w-3.5 h-3.5 shrink-0" />
+                  <span>Swipe</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => void handleSelectControlMode('tilt')}
+                  className={`flex items-center justify-center gap-1 py-1.5 px-2 [@media(max-height:500px)]:px-2.5 rounded-lg text-[11px] font-display font-bold uppercase tracking-wide transition-all cursor-pointer whitespace-nowrap ${
+                    settings.controlMode === 'tilt'
+                      ? 'bg-cyan-300 text-slate-950 shadow-[inset_0_-2px_0_rgba(14,116,144,0.45)]'
+                      : 'text-slate-300 hover:text-white'
+                  }`}
+                >
+                  <Smartphone className="w-3.5 h-3.5 shrink-0" />
+                  <span>Tilt</span>
+                </button>
+              </div>
+
+              {/* Clean 4-column Sky/Time icon dock */}
+              <div
+                className="w-full [@media(max-height:500px)]:w-auto [@media(max-height:500px)]:flex gap-1 p-1 rounded-xl shadow-lg grid grid-cols-4"
+                style={{
+                  backgroundColor: 'rgba(15, 23, 42, 0.82)',
+                  border: '2px solid rgba(15, 23, 42, 0.95)',
+                }}
+                role="group"
                 aria-label="Time of day"
               >
                 {(
                   [
-                    { value: 'auto', label: 'Auto' },
-                    { value: 'day', label: 'Normal' },
-                    { value: 'evening', label: 'Evening' },
-                    { value: 'night', label: 'Night' },
+                    { value: 'auto', label: 'Auto', Icon: Sparkles, activeClass: 'bg-sky-400 text-slate-950 shadow-[inset_0_-2px_0_rgba(12,74,110,0.45)]' },
+                    { value: 'day', label: 'Day', Icon: Sun, activeClass: 'bg-amber-300 text-slate-950 shadow-[inset_0_-2px_0_rgba(146,64,14,0.45)]' },
+                    { value: 'evening', label: 'Eve', Icon: Sunset, activeClass: 'bg-orange-400 text-slate-950 shadow-[inset_0_-2px_0_rgba(124,45,18,0.45)]' },
+                    { value: 'night', label: 'Night', Icon: Moon, activeClass: 'bg-indigo-400 text-slate-950 shadow-[inset_0_-2px_0_rgba(49,46,129,0.5)]' },
                   ] as const
-                ).map((opt) => (
+                ).map(({ value, label, Icon, activeClass }) => (
                   <button
-                    key={opt.value}
+                    key={value}
                     type="button"
-                    onClick={() =>
-                      handleSettingsChange({ ...settings, timeOfDay: opt.value })
-                    }
-                    className={`px-2.5 py-1.5 rounded-md text-xs font-semibold transition-colors cursor-pointer whitespace-nowrap ${
-                      settings.timeOfDay === opt.value
-                        ? 'bg-sky-400 text-slate-950'
-                        : 'text-slate-200 hover:text-white'
+                    onClick={() => handleSettingsChange({ ...settings, timeOfDay: value })}
+                    className={`flex items-center justify-center gap-1 py-2 [@media(max-height:500px)]:py-1.5 px-1 [@media(max-height:500px)]:px-2 rounded-lg text-[11px] font-display font-bold uppercase tracking-wide transition-all cursor-pointer whitespace-nowrap ${
+                      settings.timeOfDay === value
+                        ? activeClass
+                        : 'text-slate-300 hover:text-white'
                     }`}
                   >
-                    {opt.label}
+                    <Icon className="w-3.5 h-3.5 shrink-0" />
+                    <span>{label}</span>
                   </button>
                 ))}
               </div>
-
-              {hud.bestScore > 0 && (
-                <div className="text-sm font-semibold text-white hud-text-shadow flex items-center gap-2">
-                  <span className="text-slate-200">Best</span>
-                  <span className="font-display text-xl font-bold text-amber-300 tabular-nums">
-                    {hud.bestScore.toLocaleString()}
-                  </span>
-                </div>
-              )}
             </div>
-          </div>
 
-          {/* Single flat borderless control-hint line in bottom safe margin */}
-          <div className="flex flex-wrap items-center justify-center gap-x-3 gap-y-1 text-xs md:text-sm font-medium text-white hud-text-shadow">
-            <span>Hold Space / Click to Swing</span>
-            <span aria-hidden="true">·</span>
-            <span>A / D Steer</span>
-            <span aria-hidden="true">·</span>
-            <span>W / S Height</span>
-            <span aria-hidden="true">·</span>
-            <span>V Camera POV</span>
-            <span aria-hidden="true">·</span>
-            <span>Esc Pause</span>
+            {tiltNotice && (
+              <div
+                className="pointer-events-auto text-[11px] font-semibold text-amber-200 hud-text-shadow text-center"
+                role="status"
+              >
+                {tiltNotice}
+              </div>
+            )}
+
+            {/* Minimal touch hint right inside the bottom safe area */}
+            <div className="pt-0.5 flex items-center justify-center gap-2 text-[11px] font-medium text-white/95 hud-text-shadow">
+              <span>Hold to Swing</span>
+              <span aria-hidden="true">·</span>
+              <span>{settings.controlMode === 'tilt' ? 'Tilt to Steer' : 'Drag to Steer'}</span>
+              <span aria-hidden="true">·</span>
+              <span>Release to Launch</span>
+            </div>
           </div>
         </main>
       )}
 
-      {/* ACTIVE GAMEPLAY HUD (>= 85% unobstructed playfield, pointer-events: none wrapper) */}
+      {/* ACTIVE GAMEPLAY HUD (mobile-first two-row top bar so utility buttons never clip off-screen) */}
       {isPlaying && (
-        <div className="pointer-events-none fixed inset-0 z-20 p-4 md:p-6 flex flex-col justify-between">
-          <div className="flex items-start justify-between gap-4">
-            {/* Top-Left Perimeter Cluster: Score, Hearts/Chill Mode, Distance, Coins */}
-            <div className="flex flex-col items-start">
-              <div className="flex items-center gap-3.5">
+        <div className="pointer-events-none fixed inset-0 z-20 safe-area-hud flex flex-col justify-between">
+          <div className="flex flex-col gap-1.5 w-full">
+            {/* Row 1: Score + Lives on left, POV/Mute/Pause always inside top-right safe area */}
+            <div className="flex items-center justify-between gap-2 w-full">
+              <div className="flex items-center gap-2 min-w-0">
                 <div
-                  className="font-display text-4xl md:text-5xl font-bold text-white tabular-nums leading-none hud-outline hud-text-shadow"
+                  className="font-display text-3xl sm:text-4xl font-bold text-white tabular-nums leading-none hud-outline hud-text-shadow"
                   data-testid="hud-score"
                 >
                   {hud.score.toLocaleString()}
@@ -419,7 +539,7 @@ export default function App() {
 
                 {hud.mode === 'classic' ? (
                   <div
-                    className="flex items-center gap-1"
+                    className="flex items-center gap-0.5 shrink-0"
                     data-testid="hud-lives"
                     aria-label={`${hud.lives} of ${hud.maxLives} lives remaining`}
                   >
@@ -428,7 +548,7 @@ export default function App() {
                       return (
                         <Heart
                           key={idx}
-                          className={`w-6 h-6 transition-transform duration-200 ${
+                          className={`w-5 h-5 sm:w-6 sm:h-6 transition-transform duration-200 ${
                             alive
                               ? 'text-red-500 fill-red-500 drop-shadow-[0_2px_2px_rgba(0,0,0,0.65)]'
                               : 'text-slate-900/75 fill-slate-900/45 scale-90'
@@ -440,71 +560,34 @@ export default function App() {
                   </div>
                 ) : (
                   <span
-                    className="px-2.5 py-1 rounded-md text-xs font-display font-bold tracking-wide text-slate-950 bg-emerald-400 shadow"
+                    className="px-2 py-0.5 rounded-md text-[11px] font-display font-bold tracking-wide text-slate-950 bg-emerald-400 shadow shrink-0"
                     data-testid="hud-chill-badge"
                   >
                     Chill
                   </span>
                 )}
               </div>
-              <div className="mt-1.5 flex items-center gap-3 text-sm font-semibold text-white hud-text-shadow">
-                <span className="font-display tabular-nums text-base" data-testid="hud-distance">
-                  {hud.distance} m
-                </span>
-                <span aria-hidden="true" className="text-slate-300">
-                  ·
-                </span>
-                <span className="flex items-center gap-1.5 font-display tabular-nums text-base text-amber-300" data-testid="hud-coins">
-                  <CoinIcon className="w-4 h-4" />
-                  {hud.coins}
-                </span>
-                {hud.combo >= 2 && (
-                  <>
-                    <span aria-hidden="true" className="text-slate-300">
-                      ·
-                    </span>
-                    <span className="font-display text-sm font-bold text-emerald-300 tabular-nums">
-                      {hud.combo}x Streak
-                    </span>
-                  </>
-                )}
-              </div>
-            </div>
 
-            {/* Top-Right Perimeter Cluster: Speed + Power-ups + Utility Buttons */}
-            <div className="flex flex-col items-end gap-2.5">
-              <div className="flex items-center gap-2 pointer-events-auto">
-                {/* Speed readout */}
-                <div
-                  className="flex items-center gap-2.5 px-3 py-1.5 rounded-lg"
-                  style={{
-                    backgroundColor: 'rgba(15, 23, 42, 0.76)',
-                    border: '1px solid rgba(248, 250, 252, 0.2)',
-                  }}
-                >
-                  <div className="w-24 sm:w-28 h-2.5 rounded-full bg-slate-800 border border-slate-600/70 relative overflow-hidden">
-                    <div
-                      className={`h-full transition-all duration-100 rounded-full ${
-                        hud.speedKmh >= 170
-                          ? 'bg-rose-500'
-                          : hud.speedKmh >= 120
-                            ? 'bg-amber-400'
-                            : 'bg-emerald-400'
-                      }`}
-                      style={{
-                        width: `${Math.min(100, Math.round(hud.speedRatio * 100))}%`,
-                      }}
-                    />
-                    {/* 170 km/h wind-rush redline tick */}
-                    <span
-                      aria-hidden="true"
-                      className="absolute top-0 bottom-0 w-px bg-white/60 left-[77%]"
-                    />
-                  </div>
-                  <span className="font-display text-xs font-bold text-white tabular-nums whitespace-nowrap min-w-[54px] text-right">
-                    {hud.speedKmh} km/h
-                  </span>
-                </div>
+              <div className="flex items-center gap-1.5 pointer-events-auto shrink-0">
+                {settings.controlMode === 'tilt' && (
+                  <button
+                    type="button"
+                    tabIndex={-1}
+                    onClick={(e) => {
+                      e.currentTarget.blur();
+                      handleCalibrateTilt();
+                    }}
+                    title="Recenter tilt angle"
+                    aria-label="Recenter tilt angle"
+                    className="w-9 h-9 sm:w-10 sm:h-10 flex items-center justify-center rounded-lg text-cyan-300 hover:bg-slate-800/90 active:scale-95 transition-colors cursor-pointer"
+                    style={{
+                      backgroundColor: 'rgba(15, 23, 42, 0.78)',
+                      border: '1px solid rgba(34, 211, 238, 0.45)',
+                    }}
+                  >
+                    <Crosshair className="w-4 h-4" />
+                  </button>
+                )}
 
                 <button
                   type="button"
@@ -515,10 +598,10 @@ export default function App() {
                   }}
                   title="Switch camera perspective (V)"
                   aria-label="Switch camera perspective"
-                  className="w-10 h-10 flex items-center justify-center rounded-lg text-white hover:bg-slate-800/90 transition-colors cursor-pointer"
+                  className="w-9 h-9 sm:w-10 sm:h-10 flex items-center justify-center rounded-lg text-white hover:bg-slate-800/90 active:scale-95 transition-colors cursor-pointer"
                   style={{
-                    backgroundColor: 'rgba(15, 23, 42, 0.76)',
-                    border: '1px solid rgba(248, 250, 252, 0.2)',
+                    backgroundColor: 'rgba(15, 23, 42, 0.78)',
+                    border: '1px solid rgba(248, 250, 252, 0.22)',
                   }}
                 >
                   <Eye className="w-4 h-4" />
@@ -533,10 +616,10 @@ export default function App() {
                   }}
                   title="Toggle mute (M)"
                   aria-label={settings.muted ? 'Unmute audio' : 'Mute audio'}
-                  className="w-10 h-10 flex items-center justify-center rounded-lg text-white hover:bg-slate-800/90 transition-colors cursor-pointer"
+                  className="w-9 h-9 sm:w-10 sm:h-10 flex items-center justify-center rounded-lg text-white hover:bg-slate-800/90 active:scale-95 transition-colors cursor-pointer"
                   style={{
-                    backgroundColor: 'rgba(15, 23, 42, 0.76)',
-                    border: '1px solid rgba(248, 250, 252, 0.2)',
+                    backgroundColor: 'rgba(15, 23, 42, 0.78)',
+                    border: '1px solid rgba(248, 250, 252, 0.22)',
                   }}
                 >
                   {settings.muted ? (
@@ -555,60 +638,118 @@ export default function App() {
                   }}
                   title="Pause (Esc)"
                   aria-label="Pause game"
-                  className="w-10 h-10 flex items-center justify-center rounded-lg text-white hover:bg-slate-800/90 transition-colors cursor-pointer"
+                  className="w-9 h-9 sm:w-10 sm:h-10 flex items-center justify-center rounded-lg text-white hover:bg-slate-800/90 active:scale-95 transition-colors cursor-pointer"
                   style={{
-                    backgroundColor: 'rgba(15, 23, 42, 0.76)',
-                    border: '1px solid rgba(248, 250, 252, 0.2)',
+                    backgroundColor: 'rgba(15, 23, 42, 0.78)',
+                    border: '1px solid rgba(248, 250, 252, 0.22)',
                   }}
                 >
                   <Pause className="w-4 h-4" />
                 </button>
               </div>
-
-              {/* Active Power-Up Timers */}
-              {hud.activePowerUps.length > 0 && (
-                <div className="flex flex-col items-end gap-1.5">
-                  {hud.activePowerUps.map((pu) => {
-                    const meta = POWERUP_META[pu.type];
-                    const pct = Math.max(0, Math.min(100, (pu.remaining / pu.duration) * 100));
-                    return (
-                      <div
-                        key={pu.type}
-                        className="flex items-center gap-2 px-2.5 py-1 rounded-lg"
-                        style={{
-                          backgroundColor: 'rgba(15, 23, 42, 0.8)',
-                          border: `1px solid ${meta.color}`,
-                        }}
-                      >
-                        <PowerUpIcon type={pu.type} className="w-4 h-4 shrink-0" />
-                        <span className="text-xs font-semibold text-white whitespace-nowrap">
-                          {meta.label}
-                        </span>
-                        <div className="w-12 h-1.5 rounded-full bg-slate-700 overflow-hidden">
-                          <div
-                            className="h-full"
-                            style={{ width: `${pct}%`, backgroundColor: meta.color }}
-                          />
-                        </div>
-                        <span className="font-display text-xs text-slate-200 tabular-nums w-6 text-right">
-                          {pu.remaining.toFixed(0)}s
-                        </span>
-                      </div>
-                    );
-                  })}
-                </div>
-              )}
             </div>
+
+            {/* Row 2: Distance/Coins/Streak on left, compact speedometer on right */}
+            <div className="flex items-center justify-between gap-2 w-full">
+              <div className="flex items-center gap-2 text-xs sm:text-sm font-semibold text-white hud-text-shadow min-w-0">
+                <span className="font-display tabular-nums text-sm sm:text-base whitespace-nowrap" data-testid="hud-distance">
+                  {hud.distance} m
+                </span>
+                <span aria-hidden="true" className="text-slate-300">
+                  ·
+                </span>
+                <span className="flex items-center gap-1 font-display tabular-nums text-sm sm:text-base text-amber-300 whitespace-nowrap" data-testid="hud-coins">
+                  <CoinIcon className="w-3.5 h-3.5 sm:w-4 sm:h-4 shrink-0" />
+                  {hud.coins}
+                </span>
+                {hud.combo >= 2 && (
+                  <>
+                    <span aria-hidden="true" className="text-slate-300">
+                      ·
+                    </span>
+                    <span className="font-display text-xs sm:text-sm font-bold text-emerald-300 tabular-nums whitespace-nowrap">
+                      {hud.combo}x
+                    </span>
+                  </>
+                )}
+              </div>
+
+              {/* Compact speed readout */}
+              <div
+                className="flex items-center gap-2 px-2 py-1 rounded-lg shrink-0"
+                style={{
+                  backgroundColor: 'rgba(15, 23, 42, 0.74)',
+                  border: '1px solid rgba(248, 250, 252, 0.2)',
+                }}
+              >
+                <div className="w-16 sm:w-24 h-2 rounded-full bg-slate-800 border border-slate-600/70 relative overflow-hidden">
+                  <div
+                    className={`h-full transition-all duration-100 rounded-full ${
+                      hud.speedKmh >= 170
+                        ? 'bg-rose-500'
+                        : hud.speedKmh >= 120
+                          ? 'bg-amber-400'
+                          : 'bg-emerald-400'
+                    }`}
+                    style={{
+                      width: `${Math.min(100, Math.round(hud.speedRatio * 100))}%`,
+                    }}
+                  />
+                  {/* 170 km/h wind-rush redline tick */}
+                  <span
+                    aria-hidden="true"
+                    className="absolute top-0 bottom-0 w-px bg-white/60 left-[77%]"
+                  />
+                </div>
+                <span className="font-display text-[11px] sm:text-xs font-bold text-white tabular-nums whitespace-nowrap min-w-[46px] text-right">
+                  {hud.speedKmh} km/h
+                </span>
+              </div>
+            </div>
+
+            {/* Active Power-Up Timers */}
+            {hud.activePowerUps.length > 0 && (
+              <div className="flex flex-col items-end gap-1 pt-0.5">
+                {hud.activePowerUps.map((pu) => {
+                  const meta = POWERUP_META[pu.type];
+                  const pct = Math.max(0, Math.min(100, (pu.remaining / pu.duration) * 100));
+                  return (
+                    <div
+                      key={pu.type}
+                      className="flex items-center gap-1.5 px-2 py-0.5 rounded-lg"
+                      style={{
+                        backgroundColor: 'rgba(15, 23, 42, 0.8)',
+                        border: `1px solid ${meta.color}`,
+                      }}
+                    >
+                      <PowerUpIcon type={pu.type} className="w-3.5 h-3.5 shrink-0" />
+                      <span className="text-[11px] font-semibold text-white whitespace-nowrap">
+                        {meta.label}
+                      </span>
+                      <div className="w-10 h-1.5 rounded-full bg-slate-700 overflow-hidden">
+                        <div
+                          className="h-full"
+                          style={{ width: `${pct}%`, backgroundColor: meta.color }}
+                        />
+                      </div>
+                      <span className="font-display text-[11px] text-slate-200 tabular-nums w-5 text-right">
+                        {pu.remaining.toFixed(0)}s
+                      </span>
+                    </div>
+                  );
+                })}
+              </div>
+            )}
           </div>
 
           {/* Center-upper transient callout (Sweet Release, Near Miss, Power-Up) */}
           {hud.callout && (
             <div
               key={hud.callout.id}
-              className="fixed left-1/2 top-[22%] -translate-x-1/2 text-center pointer-events-none"
+              className="fixed left-1/2 top-[22%] -translate-x-1/2 text-center pointer-events-none px-3 w-full max-w-xs"
             >
               <div
-                className={`font-display text-2xl md:text-3xl font-bold italic hud-outline hud-text-shadow ${
+                className={`font-display text-xl sm:text-2xl font-bold italic hud-outline hud-text-shadow ${
                   hud.callout.tone === 'gold'
                     ? 'text-amber-300'
                     : hud.callout.tone === 'emerald'
@@ -621,29 +762,29 @@ export default function App() {
                 {hud.callout.label}
               </div>
               {hud.callout.sublabel && (
-                <div className="font-display text-lg font-bold text-white hud-text-shadow tabular-nums">
+                <div className="font-display text-base sm:text-lg font-bold text-white hud-text-shadow tabular-nums">
                   {hud.callout.sublabel}
                 </div>
               )}
             </div>
           )}
 
-          {/* Bottom Rear Missile Warning Indicator */}
-          <div className="flex items-end justify-center h-12">
+          {/* Bottom Rear Missile Warning Indicator (clamped inside narrow mobile screens) */}
+          <div className="flex items-end justify-center h-11">
             {hud.missileWarning.active && (
               <div
-                className="flex items-center gap-2 px-4 py-1.5 rounded-lg text-white shadow-lg"
+                className="flex items-center gap-1.5 px-3 py-1 rounded-lg text-white shadow-lg"
                 style={{
                   backgroundColor: 'rgba(185, 28, 28, 0.9)',
                   border: '1px solid #fca5a5',
-                  transform: `translateX(${hud.missileWarning.xOffset * 120}px)`,
+                  transform: `translateX(${Math.max(-64, Math.min(64, hud.missileWarning.xOffset * 70))}px)`,
                 }}
               >
-                <AlertTriangle className="w-4 h-4 text-amber-200 shrink-0" />
-                <span className="font-display text-sm font-bold tracking-wide">
+                <AlertTriangle className="w-3.5 h-3.5 text-amber-200 shrink-0" />
+                <span className="font-display text-xs font-bold tracking-wide whitespace-nowrap">
                   Missile Rear
                 </span>
-                <span className="font-display text-sm font-bold text-amber-200 tabular-nums">
+                <span className="font-display text-xs font-bold text-amber-200 tabular-nums whitespace-nowrap">
                   {hud.missileWarning.distance} m
                 </span>
               </div>
@@ -662,18 +803,18 @@ export default function App() {
           aria-label="Game paused"
         >
           <div
-            className="w-full max-w-sm rounded-xl p-6 text-center text-white shadow-2xl"
+            className="w-full max-w-xs sm:max-w-sm rounded-xl p-4 sm:p-6 text-center text-white shadow-2xl max-h-[calc(100dvh-1.5rem)] overflow-y-auto"
             style={{
               backgroundColor: 'rgba(17, 25, 40, 0.96)',
               border: '1px solid rgba(148, 163, 184, 0.25)',
             }}
           >
-            <h2 className="font-display text-3xl font-bold tracking-wide">Paused</h2>
-            <p className="mt-1 text-sm text-slate-300 tabular-nums">
+            <h2 className="font-display text-2xl sm:text-3xl font-bold tracking-wide">Paused</h2>
+            <p className="mt-1 text-xs sm:text-sm text-slate-300 tabular-nums">
               {hud.distance} m · {hud.score.toLocaleString()} pts
             </p>
 
-            <div className="mt-6 flex flex-col gap-2.5">
+            <div className="mt-4 sm:mt-6 flex flex-col gap-2">
               <button
                 type="button"
                 onClick={() => engineRef.current?.resume()}
@@ -720,13 +861,13 @@ export default function App() {
           aria-label="Run summary"
         >
           <div
-            className="w-full max-w-md rounded-xl p-6 text-center text-white shadow-2xl"
+            className="w-full max-w-xs sm:max-w-sm rounded-xl p-4 sm:p-6 text-center text-white shadow-2xl max-h-[calc(100dvh-1.5rem)] overflow-y-auto"
             style={{
               backgroundColor: 'rgba(17, 25, 40, 0.96)',
               border: '1px solid rgba(148, 163, 184, 0.28)',
             }}
           >
-            <h2 className="font-display text-3xl font-bold text-red-400 tracking-wide">
+            <h2 className="font-display text-2xl sm:text-3xl font-bold text-red-400 tracking-wide">
               Run Over
             </h2>
             {hud.deathReason && (
@@ -735,8 +876,8 @@ export default function App() {
               </p>
             )}
 
-            <div className="mt-5 grid grid-cols-2 gap-3 text-left">
-              <div className="p-3.5 rounded-lg bg-slate-900/90 border border-slate-700/70">
+            <div className="mt-4 grid grid-cols-2 gap-2.5 text-left">
+              <div className="p-2.5 sm:p-3.5 rounded-lg bg-slate-900/90 border border-slate-700/70">
                 <div className="text-xs text-slate-400">Final Score</div>
                 <div className="mt-0.5 font-display text-2xl font-bold text-white tabular-nums">
                   {hud.score.toLocaleString()}
@@ -790,6 +931,9 @@ export default function App() {
         <SettingsPanel
           settings={settings}
           onChange={handleSettingsChange}
+          onSelectControlMode={(mode) => void handleSelectControlMode(mode)}
+          onCalibrateTilt={handleCalibrateTilt}
+          tiltNotice={tiltNotice}
           onClose={() => setSettingsOpen(false)}
         />
       )}

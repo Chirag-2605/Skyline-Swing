@@ -1,13 +1,30 @@
-import { Volume2, VolumeX, X } from 'lucide-react';
-import { GameSettings } from '../game/types';
+import { Crosshair, Hand, Smartphone, Volume2, VolumeX, X } from 'lucide-react';
+import { ControlMode, GameSettings } from '../game/types';
 
 interface SettingsPanelProps {
   settings: GameSettings;
   onChange: (next: GameSettings) => void;
+  onSelectControlMode?: (mode: ControlMode) => void;
+  onCalibrateTilt?: () => void;
+  tiltNotice?: string | null;
   onClose: () => void;
 }
 
-export function SettingsPanel({ settings, onChange, onClose }: SettingsPanelProps) {
+export function SettingsPanel({
+  settings,
+  onChange,
+  onSelectControlMode,
+  onCalibrateTilt,
+  tiltNotice,
+  onClose,
+}: SettingsPanelProps) {
+  const selectControl = (mode: ControlMode) => {
+    if (onSelectControlMode) {
+      onSelectControlMode(mode);
+    } else {
+      onChange({ ...settings, controlMode: mode });
+    }
+  };
   return (
     <div
       className="fixed inset-0 z-40 flex items-center justify-center p-4"
@@ -17,14 +34,14 @@ export function SettingsPanel({ settings, onChange, onClose }: SettingsPanelProp
       aria-label="Game settings"
     >
       <div
-        className="w-full max-w-md rounded-xl p-6 text-slate-100 shadow-2xl"
+        className="w-full max-w-sm rounded-xl p-4 sm:p-5 text-slate-100 shadow-2xl max-h-[calc(100dvh-1.5rem)] overflow-y-auto"
         style={{
           backgroundColor: 'rgba(17, 25, 40, 0.96)',
           border: '1px solid rgba(148, 163, 184, 0.25)',
         }}
       >
-        <div className="flex items-center justify-between pb-4 border-b border-slate-700/70">
-          <h2 className="font-display text-2xl font-bold tracking-wide text-white">
+        <div className="flex items-center justify-between pb-3 border-b border-slate-700/70">
+          <h2 className="font-display text-xl sm:text-2xl font-bold tracking-wide text-white">
             Settings
           </h2>
           <button
@@ -37,7 +54,7 @@ export function SettingsPanel({ settings, onChange, onClose }: SettingsPanelProp
           </button>
         </div>
 
-        <div className="mt-5 space-y-5">
+        <div className="mt-4 space-y-3.5 sm:space-y-4">
           {/* Game mode selection */}
           <div>
             <div className="text-xs font-semibold text-slate-300 mb-2">
@@ -128,6 +145,65 @@ export function SettingsPanel({ settings, onChange, onClose }: SettingsPanelProp
                 First Person
               </button>
             </div>
+          </div>
+
+          {/* Steering controls selection */}
+          <div>
+            <div className="text-xs font-semibold text-slate-300 mb-2">
+              Steering Controls
+            </div>
+            <div
+              className="grid grid-cols-2 gap-2 p-1 rounded-lg bg-slate-900/90 border border-slate-700/70"
+              role="group"
+              aria-label="Steering controls"
+            >
+              <button
+                type="button"
+                onClick={() => selectControl('swipe')}
+                className={`flex items-center justify-center gap-1.5 py-2.5 px-3 text-sm font-semibold rounded-md transition-colors cursor-pointer whitespace-nowrap ${
+                  settings.controlMode === 'swipe'
+                    ? 'bg-sky-500 text-slate-950 shadow'
+                    : 'text-slate-300 hover:text-white hover:bg-slate-800'
+                }`}
+              >
+                <Hand className="w-4 h-4 shrink-0" />
+                <span>Swipe</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => selectControl('tilt')}
+                className={`flex items-center justify-center gap-1.5 py-2.5 px-3 text-sm font-semibold rounded-md transition-colors cursor-pointer whitespace-nowrap ${
+                  settings.controlMode === 'tilt'
+                    ? 'bg-cyan-400 text-slate-950 shadow'
+                    : 'text-slate-300 hover:text-white hover:bg-slate-800'
+                }`}
+              >
+                <Smartphone className="w-4 h-4 shrink-0" />
+                <span>Tilt</span>
+              </button>
+            </div>
+
+            {settings.controlMode === 'tilt' && (
+              <div className="mt-2 flex items-center justify-between gap-2">
+                <p className="text-[11px] text-slate-400 leading-snug">
+                  Hold to swing, tilt phone to steer. Auto-centers on start.
+                </p>
+                <button
+                  type="button"
+                  onClick={onCalibrateTilt}
+                  className="shrink-0 flex items-center gap-1.5 px-2.5 py-1.5 rounded-md text-xs font-semibold bg-slate-800 hover:bg-slate-700 text-cyan-300 border border-cyan-500/35 transition-colors cursor-pointer whitespace-nowrap"
+                >
+                  <Crosshair className="w-3.5 h-3.5" />
+                  <span>Recenter</span>
+                </button>
+              </div>
+            )}
+
+            {tiltNotice && (
+              <p className="mt-1.5 text-[11px] font-medium text-amber-300" role="status">
+                {tiltNotice}
+              </p>
+            )}
           </div>
 
           {/* Mute toggle */}

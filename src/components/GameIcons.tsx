@@ -4,7 +4,7 @@ export function TitleLockup() {
   return (
     <svg
       viewBox="0 0 640 164"
-      className="w-full max-w-[540px] h-auto hud-title-shadow select-none"
+      className="w-full max-w-[300px] sm:max-w-[380px] md:max-w-[440px] [@media(max-height:500px)]:max-w-[230px] mx-auto h-auto hud-title-shadow select-none"
       role="img"
       aria-label="Skyline Swing"
     >

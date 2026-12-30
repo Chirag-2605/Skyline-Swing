@@ -31,9 +31,20 @@ import {
 } from './physics';
 import { CityTextures, createCityTextures } from './textures';
 import {
+  computeTiltSteer,
+  getCurrentScreenAngle,
+  getOrientedTiltAxes,
+  isTiltSupported,
+  smoothTiltOutput,
+  TiltAxes,
+  TiltOutput,
+  TiltSample,
+} from './tilt';
+import {
   ActivePowerUpHUD,
   AnchorData,
   ChunkData,
+  ControlMode,
   FloatingCallout,
   GameMode,
   GameSettings,
@@ -294,6 +305,13 @@ export class GameEngine {
   private touchSteerX = 0;
   private touchSteerY = 0;
   private lastWebToggleTime = 0;
+  private tiltListening = false;
+  private tiltLastSample: TiltSample | null = null;
+  private tiltCalibration: TiltAxes | null = null;
+  private tiltRawTarget: TiltOutput = { steerX: 0, steerY: 0 };
+  private tiltSmoothed: TiltOutput = { steerX: 0, steerY: 0 };
+  private tiltBoundHandler: ((e: DeviceOrientationEvent) => void) | null = null;
+  private tiltOrientationHandler: (() => void) | null = null;
 
   // Camera smoothing
   private camPos = new THREE.Vector3(0, 19, 14);
@@ -1026,11 +1044,16 @@ export class GameEngine {
     const onPointerMove = (e: PointerEvent) => {
       if (this.gameState !== 'playing') return;
       if (e.pointerType === 'touch' && this.touchActive && e.pointerId === this.touchPointerId) {
-        const dx = e.clientX - this.touchStartX;
-        const dy = this.touchStartY - e.clientY;
-        const sens = this.settings.sensitivity;
-        this.touchSteerX = clamp((dx / 95) * sens, -1, 1);
-        this.touchSteerY = clamp((dy / 95) * sens, -1, 1);
+        if (this.settings.controlMode === 'swipe') {
+          const dx = e.clientX - this.touchStartX;
+          const dy = this.touchStartY - e.clientY;
+          const sens = this.settings.sensitivity;
+          this.touchSteerX = clamp((dx / 95) * sens, -1, 1);
+          this.touchSteerY = clamp((dy / 95) * sens, -1, 1);
+        } else {
+          this.touchSteerX = 0;
+          this.touchSteerY = 0;
+        }
         return;
       }
       if (this.mouseDown) {
@@ -1067,12 +1090,15 @@ export class GameEngine {
       this.touchActive = false;
       this.touchSteerX = 0;
       this.touchSteerY = 0;
+      this.tiltRawTarget = { steerX: 0, steerY: 0 };
+      this.tiltSmoothed = { steerX: 0, steerY: 0 };
     };
 
     const onVisibility = () => {
       this.isHidden = document.hidden;
       if (document.hidden) {
         clearHeld();
+        this.tiltCalibration = null;
         cancelAnimationFrame(this.frameId);
         window.clearTimeout(this.frameId);
         if (this.gameState === 'playing') {
@@ -1107,7 +1133,61 @@ export class GameEngine {
       window.removeEventListener('pointerup', onPointerUp);
       window.removeEventListener('pointercancel', onPointerUp);
       this.renderer.domElement.removeEventListener('contextmenu', onContextMenu);
+      this.detachTiltListener();
     });
+
+    this.syncTiltListener();
+  }
+
+  private syncTiltListener(): void {
+    if (this.disposed) return;
+    if (this.settings.controlMode !== 'tilt') {
+      this.detachTiltListener();
+      return;
+    }
+    if (this.tiltListening || !isTiltSupported()) return;
+
+    this.tiltBoundHandler = (e: DeviceOrientationEvent) => {
+      if (e.beta === null || e.gamma === null || !Number.isFinite(e.beta) || !Number.isFinite(e.gamma)) {
+        return;
+      }
+      const screenAngle = getCurrentScreenAngle();
+      const sample: TiltSample = {
+        beta: e.beta,
+        gamma: e.gamma,
+        screenAngle,
+      };
+      if (!this.tiltCalibration || (this.tiltLastSample && this.tiltLastSample.screenAngle !== screenAngle)) {
+        this.tiltCalibration = getOrientedTiltAxes(sample);
+      }
+      this.tiltLastSample = sample;
+      this.tiltRawTarget = computeTiltSteer(sample, this.tiltCalibration);
+    };
+
+    this.tiltOrientationHandler = () => {
+      // Auto-recalibrate on next sample after rotating between portrait and landscape
+      this.tiltCalibration = null;
+      this.tiltRawTarget = { steerX: 0, steerY: 0 };
+      this.tiltSmoothed = { steerX: 0, steerY: 0 };
+    };
+
+    window.addEventListener('deviceorientation', this.tiltBoundHandler);
+    window.addEventListener('orientationchange', this.tiltOrientationHandler);
+    this.tiltListening = true;
+  }
+
+  private detachTiltListener(): void {
+    if (this.tiltBoundHandler) {
+      window.removeEventListener('deviceorientation', this.tiltBoundHandler);
+      this.tiltBoundHandler = null;
+    }
+    if (this.tiltOrientationHandler) {
+      window.removeEventListener('orientationchange', this.tiltOrientationHandler);
+      this.tiltOrientationHandler = null;
+    }
+    this.tiltListening = false;
+    this.tiltRawTarget = { steerX: 0, steerY: 0 };
+    this.tiltSmoothed = { steerX: 0, steerY: 0 };
   }
 
   private updatePointerAim(clientX: number, clientY: number): void {
@@ -1128,7 +1208,10 @@ export class GameEngine {
     if (this.keys.has('KeyD') || this.keys.has('ArrowRight')) steerX += 1;
     if (this.keys.has('KeyW') || this.keys.has('ArrowUp')) steerY += 1;
     if (this.keys.has('KeyS') || this.keys.has('ArrowDown')) steerY -= 1;
-    if (this.touchActive) {
+    if (this.settings.controlMode === 'tilt') {
+      steerX = clamp(steerX + this.tiltSmoothed.steerX, -1, 1);
+      steerY = clamp(steerY + this.tiltSmoothed.steerY, -1, 1);
+    } else if (this.touchActive) {
       steerX = clamp(steerX + this.touchSteerX, -1, 1);
       steerY = clamp(steerY + this.touchSteerY, -1, 1);
     }
@@ -1572,6 +1655,10 @@ export class GameEngine {
     if (this.calloutTimer > 0) {
       this.calloutTimer -= dt;
       if (this.calloutTimer <= 0) this.callout = null;
+    }
+
+    if (this.settings.controlMode === 'tilt') {
+      this.tiltSmoothed = smoothTiltOutput(this.tiltSmoothed, this.tiltRawTarget, dt);
     }
 
     // Decay camera shake in real time (even during hitstop)
@@ -2354,11 +2441,19 @@ export class GameEngine {
     const targetSwingBlend = p.isSwinging ? 1 : 0;
     this.swingCamBlend += (targetSwingBlend - this.swingCamBlend) * (1 - Math.exp(-5.2 * dt));
 
-    const targetFov =
+    const aspect = this.camera.aspect || 1;
+    // Narrow portrait phones lose horizontal FOV with fixed vertical FOV; boost FOV & pull back slightly so walls, anchors, and obstacles stay readable
+    const portraitBoost = aspect < 0.8 ? clamp((0.8 - aspect) * 42, 0, 16) : 0;
+    const portraitPullback = aspect < 0.8 ? clamp((0.8 - aspect) * 11, 0, 3.8) : 0;
+
+    const targetFov = Math.min(
+      100,
       (isFP ? 78 : 64) +
-      speedRatio * 14 +
-      (this.activePowerUps.has('speed') ? 8 : 0) +
-      this.swingCamBlend * 2.8;
+        portraitBoost +
+        speedRatio * 14 +
+        (this.activePowerUps.has('speed') ? 8 : 0) +
+        this.swingCamBlend * 2.8,
+    );
     this.camFov += (targetFov - this.camFov) * (1 - Math.exp(-5.0 * dt));
     if (Math.abs(this.camera.fov - this.camFov) > 0.05) {
       this.camera.fov = this.camFov;
@@ -2366,9 +2461,14 @@ export class GameEngine {
     }
 
     if (this.gameState === 'title') {
-      // Sweeping heroic canyon camera framing the live web-swinger
-      const sway = Math.sin(this.elapsedTime * 0.45) * 4.2;
-      _v1.set(p.pos.x * 0.55 + sway, p.pos.y + 4.8, p.pos.z + 13.5);
+      // Sweeping heroic canyon camera framing the live web-swinger (tighter sway on narrow mobile screens)
+      const swayAmp = aspect < 0.8 ? 2.2 : 4.2;
+      const sway = Math.sin(this.elapsedTime * 0.45) * swayAmp;
+      _v1.set(
+        p.pos.x * 0.55 + sway,
+        p.pos.y + 4.8 + portraitPullback * 0.2,
+        p.pos.z + 13.5 + portraitPullback,
+      );
       _v2.set(p.pos.x * 0.4, p.pos.y + 1.5, p.pos.z - 22);
       this.camPos.lerp(_v1, 1 - Math.exp(-4.5 * dt));
       this.camLook.lerp(_v2, 1 - Math.exp(-5.5 * dt));
@@ -2388,8 +2488,8 @@ export class GameEngine {
       // Dynamic Third-Person POV chase camera with smooth swing height transition
       _v1.set(
         p.pos.x * 0.88 - p.vel.x * 0.07,
-        p.pos.y + 3.6 + this.swingCamBlend * 0.85,
-        p.pos.z + 10.6 + speedRatio * 1.4,
+        p.pos.y + 3.6 + this.swingCamBlend * 0.85 + portraitPullback * 0.22,
+        p.pos.z + 10.6 + speedRatio * 1.4 + portraitPullback,
       );
       _v2.set(p.pos.x * 0.92 + p.vel.x * 0.12, p.pos.y + 1.1, p.pos.z - 24);
       this.camPos.lerp(_v1, 1 - Math.exp(-7.5 * dt));
@@ -2635,6 +2735,10 @@ export class GameEngine {
     this.sound.startMusic();
     this.gameState = 'playing';
     this.resetWorld(false);
+    if (this.settings.controlMode === 'tilt') {
+      this.syncTiltListener();
+      this.calibrateTilt(false);
+    }
     document.body.dataset.state = 'playing';
     if (document.activeElement instanceof HTMLElement) {
       document.activeElement.blur();
@@ -2658,6 +2762,10 @@ export class GameEngine {
     this.sound.unlock();
     this.sound.startMusic();
     this.gameState = 'playing';
+    if (this.settings.controlMode === 'tilt') {
+      this.syncTiltListener();
+      this.calibrateTilt(false);
+    }
     document.body.dataset.state = 'playing';
     this.lastFrameTs = performance.now();
     this.pushHud(true);
@@ -2672,10 +2780,38 @@ export class GameEngine {
     this.pushHud(true);
   }
 
+  public calibrateTilt(showFeedback = true): boolean {
+    this.tiltRawTarget = { steerX: 0, steerY: 0 };
+    this.tiltSmoothed = { steerX: 0, steerY: 0 };
+    if (this.tiltLastSample) {
+      this.tiltCalibration = getOrientedTiltAxes(this.tiltLastSample);
+      if (showFeedback && this.gameState === 'playing') {
+        this.showCallout('Tilt Centered', undefined, 'cyan');
+        this.pushHud(true);
+      }
+      return true;
+    }
+    this.tiltCalibration = null;
+    if (showFeedback && this.gameState === 'playing') {
+      this.showCallout('Hold Steady...', undefined, 'cyan');
+      this.pushHud(true);
+    }
+    return false;
+  }
+
   public updateSettings(next: GameSettings): void {
     const timeChanged = next.timeOfDay !== this.settings.timeOfDay;
+    const controlChanged = next.controlMode !== this.settings.controlMode;
     this.settings = { ...next };
     this.sound.applySettings(this.settings);
+    if (controlChanged) {
+      this.touchSteerX = 0;
+      this.touchSteerY = 0;
+      if (this.settings.controlMode === 'tilt') {
+        this.tiltCalibration = null;
+      }
+      this.syncTiltListener();
+    }
     if (timeChanged) {
       if (this.settings.timeOfDay === 'day') this.dayCyclePhase = 0.08;
       else if (this.settings.timeOfDay === 'evening') this.dayCyclePhase = 0.34;
@@ -2715,6 +2851,7 @@ export class GameEngine {
     cancelAnimationFrame(this.frameId);
     window.clearTimeout(this.frameId);
     this.resizeObserver?.disconnect();
+    this.detachTiltListener();
     this.boundCleanup.forEach((fn) => fn());
     this.sound.dispose();
     this.clearChunks();
@@ -2767,11 +2904,16 @@ export function loadSavedSettings(defaults: GameSettings): GameSettings {
     if (!raw) return { ...defaults };
     const parsed = JSON.parse(raw) as Partial<GameSettings>;
     const validModes: GameMode[] = ['classic', 'chill'];
+    const validControlModes: ControlMode[] = ['swipe', 'tilt'];
     const validTimes: TimeOfDayMode[] = ['auto', 'day', 'evening', 'night'];
     return {
       perspective:
         parsed.perspective === 'first-person' ? 'first-person' : 'third-person',
       mode: parsed.mode && validModes.includes(parsed.mode) ? parsed.mode : defaults.mode,
+      controlMode:
+        parsed.controlMode && validControlModes.includes(parsed.controlMode)
+          ? parsed.controlMode
+          : defaults.controlMode,
       timeOfDay:
         parsed.timeOfDay && validTimes.includes(parsed.timeOfDay)
           ? parsed.timeOfDay
