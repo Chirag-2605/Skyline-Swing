@@ -81,6 +81,11 @@ jobs:
 
       - name: Build signed AAB
         working-directory: android
+        env:
+          KEYSTORE_FILE: ${{ github.workspace }}/android/keystore/skyline-swing-upload.jks
+          KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
         run: ./gradlew bundleRelease --no-daemon
 
       - name: Upload AAB
