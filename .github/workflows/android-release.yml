@@ -75,8 +75,8 @@ jobs:
               raise SystemExit("Could not uniquely locate versionCode in android/app/build.gradle")
           package_version = json.loads(Path("package.json").read_text())["version"]
           text, name_count = re.subn(
-              r"(?m)^(\\s*versionName\\s*(?:=\\s*)?)(['\"])[^'\"]*\\2(\\s*)$",
-              lambda match: f'{match.group(1)}"{package_version}"{match.group(4)}',
+              r"(?m)^(\\s*versionName\\s*(?:=\\s*)?)(?:\\\"[^\\\"]*\\\"|'[^']*')(\\s*)$",
+              lambda match: f'{match.group(1)}"{package_version}"{match.group(2)}',
               text,
               count=1,
           )
