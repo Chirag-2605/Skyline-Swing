@@ -2,6 +2,19 @@ import * as THREE from 'three';
 import { RoomEnvironment } from 'three/addons/environments/RoomEnvironment.js';
 import { SoundEngine } from './audio';
 import {
+  BIOME_CONFIGS,
+  BiomeManager,
+  blendBiomePalettes,
+} from './biomes';
+import { createBiomeObstacleMesh } from './biomeObstacles';
+import {
+  BiomeSceneAssets,
+  createBiomeAnchorMesh,
+  createDistantBiomeRanges,
+  populateBiomeTerrainAndScenery,
+  WorldObjectPool,
+} from './biomeScenery';
+import {
   createGeneratorState,
   generateChunk,
   GeneratorState,
@@ -35,6 +48,8 @@ import { CityTextures, createCityTextures } from './textures';
 import {
   ActivePowerUpHUD,
   AnchorData,
+  BiomeId,
+  BiomeMode,
   ChunkData,
   FloatingCallout,
   GameMode,
@@ -75,6 +90,7 @@ interface ChunkVisuals {
   coinList?: THREE.Object3D[];
   droneRotors?: THREE.Object3D[];
   wireSparks?: THREE.Object3D[];
+  pooledProps?: THREE.Group[];
 }
 
 interface ActiveMissile {
@@ -99,6 +115,7 @@ interface ParticleSlot {
   maxLife: number;
   scale: number;
   color: THREE.Color;
+  ambient?: boolean;
 }
 
 const STORAGE_BEST_KEY = 'skyline_swing_best_score_v1';
@@ -117,6 +134,19 @@ const _raycaster = new THREE.Raycaster();
 const _ndc = new THREE.Vector2();
 const _aimPlane = new THREE.Plane(new THREE.Vector3(0, 0, 1), 0);
 const _prevPlayerPos = { x: 0, y: 18, z: 0 };
+const _steerBuf = { steerX: 0, steerY: 0 };
+const EMPTY_MISSILE_WARNING: MissileWarningHUD = {
+  active: false,
+  distance: 0,
+  xOffset: 0,
+  yOffset: 0,
+  targets: [],
+};
+
+function freezeStatic(obj: THREE.Object3D): void {
+  obj.updateMatrix();
+  obj.matrixAutoUpdate = false;
+}
 
 // Pre-allocated day/night palette & scratch colors (zero GC per frame)
 const _skyDayTop = new THREE.Color(0x2f74c9);
@@ -192,6 +222,10 @@ function detectSoftwareGl(): boolean {
 export class GameEngine {
   private container: HTMLElement;
   private onHudUpdate: (snapshot: HudSnapshot) => void;
+  private onReticleUpdate:
+    | ((visible: boolean, x: number, y: number, isSwinging: boolean) => void)
+    | null = null;
+  private cachedRect = { left: 0, top: 0, width: 1280, height: 720 };
   private sound = new SoundEngine();
 
   private isSoftwareGl: boolean;
@@ -241,7 +275,14 @@ export class GameEngine {
   private webSplatMesh!: THREE.Mesh;
   private cloudsGroup = new THREE.Group();
   private distantSkyline = new THREE.Group();
+  private distantBiomeRanges: Record<Exclude<BiomeId, 'neon_city'>, THREE.Group> | null = null;
+  private biomeAssets: BiomeSceneAssets | null = null;
+  private biomePropPool: WorldObjectPool | null = null;
+  private biomeManager = new BiomeManager(4242);
+  private lastAnnouncedBiome: BiomeId = 'neon_city';
+  private ambientParticleAccum = 0;
   private carsMesh!: THREE.InstancedMesh;
+  private carCabinsMesh!: THREE.InstancedMesh;
   private carHeadlightsMesh!: THREE.InstancedMesh;
   private carTaillightsMesh!: THREE.InstancedMesh;
   private carData: Array<{ x: number; zOffset: number; speed: number; dir: number; color: THREE.Color }> = [];
@@ -356,6 +397,11 @@ export class GameEngine {
   private lowFpsTimer = 0;
   private highFpsTimer = 0;
   private qualityTier: 'high' | 'balanced' | 'low' = 'high';
+  private lastTrafficLightState = -1;
+  private lastTrafficBoost = -1;
+  private _lastBiomeDist = -1;
+  private _cachedBiomeState: ReturnType<BiomeManager['getStateAtDistance']> | null = null;
+  private _cachedBiomePalette: ReturnType<typeof blendBiomePalettes> | null = null;
   private resizeObserver: ResizeObserver | null = null;
   private boundCleanup: Array<() => void> = [];
 
@@ -435,6 +481,7 @@ export class GameEngine {
     this.renderer.domElement.setAttribute('data-testid', 'game-canvas');
 
     this.container.appendChild(this.renderer.domElement);
+    this.updateCachedCanvasRect();
 
     // Handle WebGL context loss safely
     const onContextLost = (e: Event) => {
@@ -471,12 +518,12 @@ export class GameEngine {
     this.sunLight.castShadow = !this.isSoftwareGl;
     this.sunLight.shadow.mapSize.width = 1024;
     this.sunLight.shadow.mapSize.height = 1024;
-    this.sunLight.shadow.camera.near = 10;
-    this.sunLight.shadow.camera.far = 240;
-    this.sunLight.shadow.camera.left = -48;
-    this.sunLight.shadow.camera.right = 48;
-    this.sunLight.shadow.camera.top = 60;
-    this.sunLight.shadow.camera.bottom = -40;
+    this.sunLight.shadow.camera.near = 20;
+    this.sunLight.shadow.camera.far = 190;
+    this.sunLight.shadow.camera.left = -34;
+    this.sunLight.shadow.camera.right = 34;
+    this.sunLight.shadow.camera.top = 44;
+    this.sunLight.shadow.camera.bottom = -28;
     this.sunLight.shadow.bias = -0.0005;
     this.sunLight.shadow.normalBias = 0.02;
     this.scene.add(this.sunLight);
@@ -883,11 +930,13 @@ export class GameEngine {
       });
     }
 
-    // 3. Distant skyscraper skyline silhouettes flanking the horizon
+    // 3. Distant skyscraper skyline silhouettes flanking the horizon (cross-faded with biome ranges)
     this.skylineMat = new THREE.MeshStandardMaterial({
       color: 0x8ea4bd,
       roughness: 0.85,
       metalness: 0.1,
+      transparent: true,
+      opacity: 1,
     });
     const farBox = new THREE.BoxGeometry(1, 1, 1);
     for (let i = 0; i < 28; i++) {
@@ -902,28 +951,45 @@ export class GameEngine {
     }
     this.scene.add(this.distantSkyline);
 
-    // 4. Instanced street cars + glowing headlights & taillights
-    const carCount = 26;
-    const carGeo = new THREE.BoxGeometry(2.1, 1.35, 4.4);
+    // 3b. Shared biome assets, scenery pool & distant mountain/mesa/peak/canyon horizon ranges
+    this.biomeAssets = new BiomeSceneAssets(this.renderer.capabilities.getMaxAnisotropy());
+    this.biomePropPool = new WorldObjectPool(this.biomeAssets, 80);
+    this.distantBiomeRanges = createDistantBiomeRanges(this.biomeAssets);
+    (Object.values(this.distantBiomeRanges) as THREE.Group[]).forEach((grp) => {
+      this.scene.add(grp);
+    });
+
+    // 4. Instanced sleek urban cars (lower body + tinted roof cabin + lights)
+    const carCount = 14;
+    const carGeo = new THREE.BoxGeometry(1.92, 0.86, 4.25);
     const carMat = new THREE.MeshStandardMaterial({
       color: 0xffffff,
-      roughness: 0.28,
-      metalness: 0.6,
+      roughness: 0.32,
+      metalness: 0.55,
     });
     this.carsMesh = new THREE.InstancedMesh(carGeo, carMat, carCount);
     this.carsMesh.frustumCulled = false;
 
-    const headGeo = new THREE.BoxGeometry(1.7, 0.28, 0.2);
-    const headMat = new THREE.MeshBasicMaterial({ color: 0xfef9c3 });
+    const cabinGeo = new THREE.BoxGeometry(1.62, 0.56, 2.18);
+    const cabinMat = new THREE.MeshStandardMaterial({
+      color: 0x1e293b,
+      roughness: 0.22,
+      metalness: 0.72,
+    });
+    this.carCabinsMesh = new THREE.InstancedMesh(cabinGeo, cabinMat, carCount);
+    this.carCabinsMesh.frustumCulled = false;
+
+    const headGeo = new THREE.BoxGeometry(1.52, 0.18, 0.16);
+    const headMat = new THREE.MeshBasicMaterial({ color: 0xfef3c7 });
     this.carHeadlightsMesh = new THREE.InstancedMesh(headGeo, headMat, carCount);
     this.carHeadlightsMesh.frustumCulled = false;
 
-    const tailGeo = new THREE.BoxGeometry(1.7, 0.26, 0.2);
-    const tailMat = new THREE.MeshBasicMaterial({ color: 0xef4444 });
+    const tailGeo = new THREE.BoxGeometry(1.52, 0.16, 0.16);
+    const tailMat = new THREE.MeshBasicMaterial({ color: 0xdc2626 });
     this.carTaillightsMesh = new THREE.InstancedMesh(tailGeo, tailMat, carCount);
     this.carTaillightsMesh.frustumCulled = false;
 
-    const palette = [0xef4444, 0xf8fafc, 0x3b82f6, 0xf59e0b, 0x334155, 0x10b981];
+    const palette = [0x334155, 0xcbd5e1, 0x1e3a5f, 0x6b2c35, 0x475569, 0xe2e8f0];
     const lanes = [-10.5, -4.5, 4.5, 10.5];
     for (let i = 0; i < carCount; i++) {
       const laneIdx = i % lanes.length;
@@ -932,14 +998,15 @@ export class GameEngine {
       this.carsMesh.setColorAt(i, col);
       this.carData.push({
         x: lanes[laneIdx],
-        zOffset: (i * 23) % 360,
-        speed: 14 + (i % 4) * 4,
+        zOffset: (i * 29 + laneIdx * 17) % 360,
+        speed: 14 + (i % 4) * 3.5,
         dir,
         color: col,
       });
     }
     if (this.carsMesh.instanceColor) this.carsMesh.instanceColor.needsUpdate = true;
     this.scene.add(this.carsMesh);
+    this.scene.add(this.carCabinsMesh);
     this.scene.add(this.carHeadlightsMesh);
     this.scene.add(this.carTaillightsMesh);
 
@@ -997,6 +1064,7 @@ export class GameEngine {
       slot.maxLife = slot.life;
       slot.scale = scale * (0.7 + Math.random() * 0.6);
       slot.color.setHex(hexColor);
+      slot.ambient = false;
     }
   }
 
@@ -1013,10 +1081,10 @@ export class GameEngine {
         this.particlesMesh.setMatrixAt(i, _mat4);
         continue;
       }
-      p.vel.y -= 9.5 * dt;
+      if (!p.ambient) p.vel.y -= 9.5 * dt;
       p.pos.addScaledVector(p.vel, dt);
       const t = p.life / p.maxLife;
-      const s = p.scale * t;
+      const s = p.ambient ? p.scale * Math.min(1, t * 2.5) : p.scale * t;
       _scale.setScalar(s);
       _quat.identity();
       _mat4.compose(p.pos, _quat, _scale);
@@ -1189,8 +1257,18 @@ export class GameEngine {
     });
   }
 
+  private updateCachedCanvasRect(): void {
+    const r = this.renderer?.domElement?.getBoundingClientRect();
+    if (r && r.width > 0 && r.height > 0) {
+      this.cachedRect.left = r.left;
+      this.cachedRect.top = r.top;
+      this.cachedRect.width = r.width;
+      this.cachedRect.height = r.height;
+    }
+  }
+
   private updatePointerAim(clientX: number, clientY: number): void {
-    const rect = this.renderer.domElement.getBoundingClientRect();
+    const rect = this.cachedRect;
     if (!rect.width || !rect.height) return;
     _ndc.x = ((clientX - rect.left) / rect.width) * 2 - 1;
     _ndc.y = -((clientY - rect.top) / rect.height) * 2 + 1;
@@ -1212,7 +1290,9 @@ export class GameEngine {
       steerY = clamp(steerY + this.touchSteerY, -1, 1);
     }
     const sens = this.settings.sensitivity;
-    return { steerX: clamp(steerX * sens, -1, 1), steerY: clamp(steerY * sens, -1, 1) };
+    _steerBuf.steerX = clamp(steerX * sens, -1, 1);
+    _steerBuf.steerY = clamp(steerY * sens, -1, 1);
+    return _steerBuf;
   }
 
   private getAllAnchors(): AnchorData[] {
@@ -1292,8 +1372,19 @@ export class GameEngine {
     this.calloutTimer = 1.05;
   }
 
+  private releaseChunkProps(cv: ChunkVisuals): void {
+    if (!cv.pooledProps || cv.pooledProps.length === 0) return;
+    if (this.biomePropPool) {
+      for (let i = 0; i < cv.pooledProps.length; i++) {
+        this.biomePropPool.release(cv.pooledProps[i]);
+      }
+    }
+    cv.pooledProps.length = 0;
+  }
+
   private clearChunks(): void {
     this.chunks.forEach((cv) => {
+      this.releaseChunkProps(cv);
       this.scene.remove(cv.group);
       disposeObjectResources(cv.group);
     });
@@ -1333,7 +1424,17 @@ export class GameEngine {
     this.clearChunks();
     this.clearMissiles();
 
-    this.rng = new SeededRng(isTitleAutopilot ? 4242 : Date.now() & 0xffffff);
+    const runSeed = isTitleAutopilot ? 4242 : Date.now() & 0xffffff;
+    this.rng = new SeededRng(runSeed);
+    const lockedBiome: BiomeId | null =
+      this.settings.biomeMode === 'auto' ? null : this.settings.biomeMode;
+    this.biomeManager = new BiomeManager(runSeed, BIOME_CONFIGS, lockedBiome);
+    this._lastBiomeDist = -1;
+    this._cachedBiomeState = null;
+    this._cachedBiomePalette = null;
+    this.lastTrafficLightState = -1;
+    this.lastAnnouncedBiome = lockedBiome ?? 'neon_city';
+    this.ambientParticleAccum = 0;
     this.genState = createGeneratorState();
     this.player = this.createInitialPlayer();
     this.physicsAccum = 0;
@@ -1390,7 +1491,34 @@ export class GameEngine {
   private ensureChunk(index: number): void {
     if (this.chunks.has(index)) return;
     const isChill = this.settings.mode === 'chill' && this.gameState !== 'title';
-    const data = generateChunk(index, this.rng, this.genState, { chill: isChill });
+    const chunkCenterDist = Math.max(0, (index + 0.5) * WORLD.CHUNK_LENGTH);
+    const biomeState = this.biomeManager
+      ? this.biomeManager.getStateAtDistance(chunkCenterDist)
+      : {
+          currentBiome: 'neon_city' as BiomeId,
+          nextBiome: 'neon_city' as BiomeId,
+          dominantBiome: 'neon_city' as BiomeId,
+          transitionBlend: 0,
+        };
+    const data = generateChunk(index, this.rng, this.genState, {
+      chill: isChill,
+      biome: biomeState.currentBiome,
+      nextBiome: biomeState.nextBiome,
+      biomeBlend: biomeState.transitionBlend,
+    });
+    const chunkBiome = data.biome ?? 'neon_city';
+    const chunkNextBiome = data.nextBiome ?? chunkBiome;
+    const chunkBlend = data.biomeBlend ?? 0;
+    const dominantBiome = chunkBlend >= 0.5 ? chunkNextBiome : chunkBiome;
+    const cityWeight =
+      chunkBiome === 'neon_city' && chunkNextBiome === 'neon_city'
+        ? 1
+        : chunkBiome === 'neon_city'
+        ? 1 - chunkBlend
+        : chunkNextBiome === 'neon_city'
+        ? chunkBlend
+        : 0;
+
     const group = new THREE.Group();
     const anchorMeshes = new Map<number, THREE.Group>();
     const obstacleMeshes = new Map<number, THREE.Group>();
@@ -1401,53 +1529,98 @@ export class GameEngine {
     const coinList: THREE.Object3D[] = [];
     const droneRotors: THREE.Object3D[] = [];
     const wireSparks: THREE.Object3D[] = [];
+    const pooledProps: THREE.Group[] = [];
 
-    // Road deck + sidewalks (shared geometry & material)
-    const roadMesh = new THREE.Mesh(this.sharedRoadGeo, this.roadMat);
-    roadMesh.rotation.x = -Math.PI / 2;
-    roadMesh.position.set(0, 0, data.zStart - WORLD.CHUNK_LENGTH * 0.5);
-    roadMesh.receiveShadow = true;
-    group.add(roadMesh);
+    // Natural biome ground, river/drybed, flanks, trees, cactuses, rocks, peaks & canyon pillars
+    if (cityWeight < 0.99 && this.biomeAssets && this.biomePropPool) {
+      const naturalBiome: BiomeId =
+        dominantBiome !== 'neon_city'
+          ? dominantBiome
+          : chunkBiome !== 'neon_city'
+          ? chunkBiome
+          : chunkNextBiome;
+      populateBiomeTerrainAndScenery(
+        naturalBiome,
+        data.zStart,
+        index,
+        group,
+        pooledProps,
+        this.biomePropPool,
+        this.biomeAssets,
+        cityWeight,
+      );
+    }
 
-    // Streetlight poles + warm glow pools on sidewalk (light up at evening/night)
-    for (let lz = 0; lz < 3; lz++) {
-      const pz = data.zStart - 10 - lz * 22;
-      for (const s of [-1, 1]) {
-        const pole = new THREE.Mesh(this.sharedLampPoleGeo, this.darkTrimMat);
-        pole.position.set(s * 17.5, 3.2, pz);
-        group.add(pole);
-        const bulb = new THREE.Mesh(this.sharedLampBulbGeo, this.lampBulbMat);
-        bulb.position.set(s * 16.9, 6.3, pz);
-        group.add(bulb);
-        const pool = new THREE.Mesh(this.sharedLampPoolGeo, this.lampPoolMat);
-        pool.rotation.x = -Math.PI / 2;
-        pool.position.set(s * 15.8, 0.06, pz);
-        group.add(pool);
+    // Road deck + sidewalks (Neon City & city transition zones only)
+    if (cityWeight > 0.12) {
+      const roadMesh = new THREE.Mesh(this.sharedRoadGeo, this.roadMat);
+      roadMesh.rotation.x = -Math.PI / 2;
+      roadMesh.position.set(0, 0, data.zStart - WORLD.CHUNK_LENGTH * 0.5);
+      roadMesh.receiveShadow = true;
+      freezeStatic(roadMesh);
+      group.add(roadMesh);
+
+      // Grounded urban alley floor slab beneath buildings so sky horizon never peeks through gaps
+      const alleySlab = new THREE.Mesh(this.sharedUnitBoxGeo, this.roofMat);
+      alleySlab.scale.set(120, 0.16, WORLD.CHUNK_LENGTH);
+      alleySlab.position.set(0, -0.1, data.zStart - WORLD.CHUNK_LENGTH * 0.5);
+      alleySlab.receiveShadow = true;
+      freezeStatic(alleySlab);
+      group.add(alleySlab);
+    }
+
+    // Streetlight poles + warm glow pools & sparser traffic signals (Neon City sections)
+    if (cityWeight > 0.4) {
+      for (let lz = 0; lz < 2; lz++) {
+        const pz = data.zStart - 16 - lz * 32;
+        for (const s of [-1, 1]) {
+          const pole = new THREE.Mesh(this.sharedLampPoleGeo, this.darkTrimMat);
+          pole.position.set(s * 17.5, 3.2, pz);
+          freezeStatic(pole);
+          group.add(pole);
+          const bulb = new THREE.Mesh(this.sharedLampBulbGeo, this.lampBulbMat);
+          bulb.position.set(s * 16.9, 6.3, pz);
+          freezeStatic(bulb);
+          group.add(bulb);
+          const pool = new THREE.Mesh(this.sharedLampPoolGeo, this.lampPoolMat);
+          pool.rotation.x = -Math.PI / 2;
+          pool.position.set(s * 15.8, 0.06, pz);
+          freezeStatic(pool);
+          group.add(pool);
+        }
+      }
+
+      // Traffic light signal masts on every other chunk near crosswalk
+      if (data.index % 2 === 0) {
+        const tz = data.zStart - 5.5;
+        for (const s of [-1, 1]) {
+          const mast = new THREE.Mesh(this.sharedTrafficMastGeo, this.darkTrimMat);
+          mast.position.set(s * 16.8, 3.6, tz);
+          freezeStatic(mast);
+          group.add(mast);
+          const arm = new THREE.Mesh(this.sharedTrafficArmGeo, this.darkTrimMat);
+          arm.position.set(s * 14.8, 6.9, tz);
+          freezeStatic(arm);
+          group.add(arm);
+          const housing = new THREE.Mesh(this.sharedTrafficHousingGeo, this.darkTrimMat);
+          housing.position.set(s * 13.0, 6.5, tz);
+          freezeStatic(housing);
+          group.add(housing);
+          const red = new THREE.Mesh(this.sharedTrafficLensGeo, this.trafficRedMat);
+          red.position.set(s * 13.0, 7.02, tz + 0.28);
+          freezeStatic(red);
+          const yel = new THREE.Mesh(this.sharedTrafficLensGeo, this.trafficYellowMat);
+          yel.position.set(s * 13.0, 6.5, tz + 0.28);
+          freezeStatic(yel);
+          const grn = new THREE.Mesh(this.sharedTrafficLensGeo, this.trafficGreenMat);
+          grn.position.set(s * 13.0, 5.98, tz + 0.28);
+          freezeStatic(grn);
+          group.add(red, yel, grn);
+        }
       }
     }
 
-    // Traffic light signal masts near each crosswalk
-    const tz = data.zStart - 5.5;
-    for (const s of [-1, 1]) {
-      const mast = new THREE.Mesh(this.sharedTrafficMastGeo, this.darkTrimMat);
-      mast.position.set(s * 16.8, 3.6, tz);
-      group.add(mast);
-      const arm = new THREE.Mesh(this.sharedTrafficArmGeo, this.darkTrimMat);
-      arm.position.set(s * 14.8, 6.9, tz);
-      group.add(arm);
-      const housing = new THREE.Mesh(this.sharedTrafficHousingGeo, this.darkTrimMat);
-      housing.position.set(s * 13.0, 6.5, tz);
-      group.add(housing);
-      const red = new THREE.Mesh(this.sharedTrafficLensGeo, this.trafficRedMat);
-      red.position.set(s * 13.0, 7.02, tz + 0.28);
-      const yel = new THREE.Mesh(this.sharedTrafficLensGeo, this.trafficYellowMat);
-      yel.position.set(s * 13.0, 6.5, tz + 0.28);
-      const grn = new THREE.Mesh(this.sharedTrafficLensGeo, this.trafficGreenMat);
-      grn.position.set(s * 13.0, 5.98, tz + 0.28);
-      group.add(red, yel, grn);
-    }
-
-    // Buildings with composite rooftop details using shared unit geometries & cached materials
+    // Buildings with grounded podium bases & composite rooftop details (static matrices frozen)
     for (const b of data.buildings) {
       const bMat = this.buildingMaterials[b.styleIndex % this.buildingMaterials.length];
       const box = new THREE.Mesh(this.sharedUnitBoxGeo, bMat);
@@ -1455,12 +1628,27 @@ export class GameEngine {
       box.position.set(b.x, b.height * 0.5, b.z);
       box.castShadow = false;
       box.receiveShadow = true;
+      freezeStatic(box);
       group.add(box);
+
+      // Street-level architectural podium / lobby base band grounding tower to sidewalk
+      const podium = new THREE.Mesh(this.sharedUnitBoxGeo, this.darkTrimMat);
+      podium.scale.set(b.width + 0.45, 4.6, b.depth + 0.45);
+      podium.position.set(b.x, 2.3, b.z);
+      freezeStatic(podium);
+      group.add(podium);
+
+      const cornice = new THREE.Mesh(this.sharedUnitBoxGeo, this.roofMat);
+      cornice.scale.set(b.width + 0.72, 0.55, b.depth + 0.72);
+      cornice.position.set(b.x, 4.75, b.z);
+      freezeStatic(cornice);
+      group.add(cornice);
 
       // Rooftop parapet trim
       const cap = new THREE.Mesh(this.sharedUnitBoxGeo, this.roofMat);
       cap.scale.set(b.width + 0.6, 1.2, b.depth + 0.6);
       cap.position.set(b.x, b.height + 0.4, b.z);
+      freezeStatic(cap);
       group.add(cap);
 
       if (b.hasPenthouse) {
@@ -1470,6 +1658,7 @@ export class GameEngine {
         const ph = new THREE.Mesh(this.sharedUnitBoxGeo, this.roofMat);
         ph.scale.set(phW, phH, phD);
         ph.position.set(b.x, b.height + phH * 0.5 + 0.6, b.z);
+        freezeStatic(ph);
         group.add(ph);
       }
 
@@ -1477,18 +1666,22 @@ export class GameEngine {
         const tank = new THREE.Mesh(this.sharedUnitCyl10Geo, this.darkTrimMat);
         tank.scale.set(1.9, 3.4, 1.9);
         tank.position.set(b.x - b.side * (b.width * 0.2), b.height + 4.2, b.z + 2.5);
+        freezeStatic(tank);
         group.add(tank);
         const cone = new THREE.Mesh(this.sharedUnitCone10Geo, this.roofMat);
         cone.position.set(b.x - b.side * (b.width * 0.2), b.height + 6.6, b.z + 2.5);
+        freezeStatic(cone);
         group.add(cone);
       }
 
       if (b.hasSpire) {
         const spire = new THREE.Mesh(this.sharedUnitCyl6Geo, this.darkTrimMat);
         spire.position.set(b.x, b.height + 9.5, b.z);
+        freezeStatic(spire);
         group.add(spire);
         const beacon = new THREE.Mesh(this.sharedBeaconGeo, this.beaconMat);
         beacon.position.set(b.x, b.height + 18.6, b.z);
+        freezeStatic(beacon);
         group.add(beacon);
       }
 
@@ -1497,16 +1690,26 @@ export class GameEngine {
           this.billboardMaterials[
             Math.abs(Math.round(b.z + b.billboardY)) % this.billboardMaterials.length
           ];
+        const frame = new THREE.Mesh(this.sharedUnitBoxGeo, this.darkTrimMat);
+        frame.scale.set(0.32, 4.5, 10.6);
+        frame.position.set(b.x - b.side * (b.width * 0.5 + 0.22), b.billboardY, b.z);
+        freezeStatic(frame);
+        group.add(frame);
+
         const bb = new THREE.Mesh(this.sharedUnitBoxGeo, bbMat);
-        bb.scale.set(0.65, 5.4, 11.8);
-        bb.position.set(b.x - b.side * (b.width * 0.5 + 0.45), b.billboardY, b.z);
+        bb.scale.set(0.08, 4.1, 10.2);
+        bb.position.set(b.x - b.side * (b.width * 0.5 + 0.4), b.billboardY, b.z);
+        freezeStatic(bb);
         group.add(bb);
       }
     }
 
-    // Anchors (cache ring & core references once on spawn)
+    // Anchors (cache ring & core references once on spawn; biome-matched structural supports)
     for (const a of data.anchors) {
-      const mesh = createAnchorMesh(a.kind, a.side, a.pos.x, this.hazardMat);
+      const mesh =
+        dominantBiome !== 'neon_city' && this.biomeAssets
+          ? createBiomeAnchorMesh(dominantBiome, a.side, a.pos.x, this.biomeAssets)
+          : createAnchorMesh(a.kind, a.side, a.pos.x, this.hazardMat);
       mesh.position.set(a.pos.x, a.pos.y, a.pos.z);
       group.add(mesh);
       anchorMeshes.set(a.id, mesh);
@@ -1517,10 +1720,12 @@ export class GameEngine {
       });
     }
 
-    // Obstacles (with vintage retro marquee & boulevard sign textures; cache animated parts)
+    // Obstacles (biome-matched meshes honoring exact ObstacleBox collision dimensions)
     for (const o of data.obstacles) {
       const vTex = this.textures.vintageSigns[o.id % this.textures.vintageSigns.length];
-      const mesh = createObstacleMesh(o, this.hazardMat, vTex, this.textures.gantrySign);
+      const mesh = this.biomeAssets
+        ? createBiomeObstacleMesh(o, this.biomeAssets, this.hazardMat, vTex, this.textures.gantrySign)
+        : createObstacleMesh(o, this.hazardMat, vTex, this.textures.gantrySign);
       group.add(mesh);
       obstacleMeshes.set(o.id, mesh);
       if (o.kind === 'drone' || o.kind === 'wire') {
@@ -1567,6 +1772,7 @@ export class GameEngine {
       coinList,
       droneRotors,
       wireSparks,
+      pooledProps,
     });
   }
 
@@ -1578,6 +1784,7 @@ export class GameEngine {
     const minKeep = currentIdx - WORLD.VISIBLE_CHUNKS_BEHIND - 1;
     this.chunks.forEach((cv, key) => {
       if (key < minKeep) {
+        this.releaseChunkProps(cv);
         this.scene.remove(cv.group);
         disposeObjectResources(cv.group);
         this.chunks.delete(key);
@@ -1699,6 +1906,7 @@ export class GameEngine {
     if (this.gameState === 'gameover') return;
     this.gameState = 'gameover';
     document.body.dataset.state = 'gameover';
+    this.onReticleUpdate?.(false, 0.5, 0.35, false);
     this.sound.stopMusic(true);
     this.sound.updateWind(0, false, false);
     this.sound.playGameOver();
@@ -2199,25 +2407,71 @@ export class GameEngine {
     }
   }
 
+  private getFrameBiomeData(dist: number): {
+    biomeState: ReturnType<BiomeManager['getStateAtDistance']>;
+    bp: ReturnType<typeof blendBiomePalettes>;
+  } {
+    const quant = Math.round(dist * 0.5);
+    if (quant !== this._lastBiomeDist || !this._cachedBiomeState || !this._cachedBiomePalette) {
+      this._lastBiomeDist = quant;
+      const biomeState = this.biomeManager
+        ? this.biomeManager.getStateAtDistance(dist)
+        : {
+            currentBiome: 'neon_city' as BiomeId,
+            nextBiome: 'neon_city' as BiomeId,
+            dominantBiome: 'neon_city' as BiomeId,
+            transitionBlend: 0,
+            segmentIndex: 0,
+            segmentStart: 0,
+            segmentEnd: 9999,
+            biomeWeights: {
+              neon_city: 1,
+              mountain_valley: 0,
+              cactus_desert: 0,
+              mountain_peaks: 0,
+            } as Record<BiomeId, number>,
+          };
+      this._cachedBiomeState = biomeState;
+      this._cachedBiomePalette = blendBiomePalettes(
+        biomeState.currentBiome,
+        biomeState.nextBiome,
+        biomeState.transitionBlend,
+      );
+    }
+    return { biomeState: this._cachedBiomeState, bp: this._cachedBiomePalette };
+  }
+
   private applyDayNightLighting(): void {
     const dn = computeDayNightState(this.dayCyclePhase);
+    const playerDist = Math.max(0, -this.renderPos.z);
+    const { biomeState, bp } = this.getFrameBiomeData(playerDist);
 
-    // Sky gradient palette blend (zero allocations per frame)
-    _colA.copy(_skyDayTop).lerp(_skyEveTop, dn.eveningFactor).lerp(_skyNitTop, dn.nightFactor);
-    _colB.copy(_skyDayMid).lerp(_skyEveMid, dn.eveningFactor).lerp(_skyNitMid, dn.nightFactor);
-    _colC.copy(_skyDayHor).lerp(_skyEveHor, dn.eveningFactor).lerp(_skyNitHor, dn.nightFactor);
+    // Announce new biome arrival using existing callout HUD (once per transition, never in title autopilot)
+    if (
+      this.gameState === 'playing' &&
+      biomeState.dominantBiome !== this.lastAnnouncedBiome
+    ) {
+      this.lastAnnouncedBiome = biomeState.dominantBiome;
+      const cfg = BIOME_CONFIGS[biomeState.dominantBiome];
+      this.showCallout(cfg.displayName, 'Entering New Region', cfg.calloutTone);
+    }
+
+    // Sky gradient palette blend (biome base palette smoothly modulated by day/evening/night cycle)
+    _colA.setHex(bp.skyTop).lerp(_skyEveTop, dn.eveningFactor).lerp(_skyNitTop, dn.nightFactor);
+    _colB.setHex(bp.skyMid).lerp(_skyEveMid, dn.eveningFactor).lerp(_skyNitMid, dn.nightFactor);
+    _colC.setHex(bp.skyHorizon).lerp(_skyEveHor, dn.eveningFactor).lerp(_skyNitHor, dn.nightFactor);
 
     this.skyMat.uniforms.uTopColor.value.copy(_colA);
     this.skyMat.uniforms.uMidColor.value.copy(_colB);
     this.skyMat.uniforms.uHorizonColor.value.copy(_colC);
 
     // Match background & distance fog to horizon seamlessly
-    _colA.copy(_fogDayCol).lerp(_fogEveCol, dn.eveningFactor).lerp(_fogNitCol, dn.nightFactor);
+    _colA.setHex(bp.fogColor).lerp(_fogEveCol, dn.eveningFactor).lerp(_fogNitCol, dn.nightFactor);
     (this.scene.background as THREE.Color).copy(_colA);
     (this.scene.fog as THREE.FogExp2).color.copy(_colA);
-    (this.scene.fog as THREE.FogExp2).density = 0.0044 + dn.nightFactor * 0.0007;
+    (this.scene.fog as THREE.FogExp2).density = bp.fogDensity + dn.nightFactor * 0.0007;
 
-    // Orbiting Sun and Moon framed cleanly inside the skyscraper canyon corridor
+    // Orbiting Sun and Moon framed cleanly inside the corridor
     const orbitR = 325;
     const sunAngle = (this.dayCyclePhase - 0.1) * Math.PI * 2;
     const sunX = Math.sin(sunAngle) * 54 + 6;
@@ -2237,35 +2491,71 @@ export class GameEngine {
     (this.starsPoints.material as THREE.PointsMaterial).opacity = dn.starsOpacity;
     this.starsPoints.visible = dn.starsOpacity > 0.02;
 
-    // Modulate studio PMREM reflection brightness so night buildings drop into moody dark blue shadow
+    // Modulate studio PMREM reflection brightness so night scenes drop into moody shadow
     this.scene.environmentIntensity = 1.0 - dn.eveningFactor * 0.36 - dn.nightFactor * 0.72;
 
-    // Light rig colors & intensities (warm golden key by day, coral sunset, cool silver moonlight at night)
-    _colA.copy(_hemiDaySky).lerp(_hemiEveSky, dn.eveningFactor * 0.75).lerp(_hemiNitSky, dn.nightFactor);
-    _colB.copy(_hemiDayGnd).lerp(_hemiEveGnd, dn.eveningFactor * 0.5).lerp(_hemiNitGnd, dn.nightFactor);
+    // Light rig colors & intensities
+    _colA.setHex(bp.hemiSky).lerp(_hemiEveSky, dn.eveningFactor * 0.75).lerp(_hemiNitSky, dn.nightFactor);
+    _colB.setHex(bp.hemiGround).lerp(_hemiEveGnd, dn.eveningFactor * 0.5).lerp(_hemiNitGnd, dn.nightFactor);
     this.hemiLight.color.copy(_colA);
     this.hemiLight.groundColor.copy(_colB);
     this.hemiLight.intensity = 0.85 - dn.eveningFactor * 0.22 - dn.nightFactor * 0.52;
 
-    _colA.copy(_keyDayCol).lerp(_keyEveCol, dn.eveningFactor).lerp(_keyNitCol, dn.nightFactor);
+    _colA.setHex(bp.keyLight).lerp(_keyEveCol, dn.eveningFactor).lerp(_keyNitCol, dn.nightFactor);
     this.sunLight.color.copy(_colA);
     this.sunLight.intensity = 1.85 - dn.eveningFactor * 0.55 - dn.nightFactor * 1.25;
 
     this.rimLight.intensity = 0.52 - dn.nightFactor * 0.2;
     this.renderer.toneMappingExposure = 1.12 - dn.nightFactor * 0.08;
 
-    // Clouds & distant skyline silhouettes react to sky tint
+    // Clouds & distant silhouettes react to both biome palette & sky tint
     this.cloudMat.color
-      .setHex(0xfff5eb)
+      .setHex(bp.cloudTint)
       .lerp(_cloudEveCol, dn.eveningFactor * 0.85)
       .lerp(_cloudNitCol, dn.nightFactor);
     for (let i = 0; i < this.cloudItems.length; i++) {
       this.cloudItems[i].mat.color.copy(this.cloudMat.color);
     }
+
+    // Cross-fade Neon City distant skyline vs natural biome distant mountain/mesa/peak ranges
+    const cityOp = clamp(biomeState.biomeWeights.neon_city, 0, 1);
     this.skylineMat.color
       .setHex(0x8ea4bd)
       .lerp(_skylineEveCol, dn.eveningFactor * 0.75)
       .lerp(_skylineNitCol, dn.nightFactor);
+    this.skylineMat.opacity = cityOp;
+    this.distantSkyline.visible = cityOp > 0.02;
+
+    if (this.distantBiomeRanges && this.biomeAssets) {
+      const naturalIds: Array<Exclude<BiomeId, 'neon_city'>> = [
+        'mountain_valley',
+        'cactus_desert',
+        'mountain_peaks',
+      ];
+      for (let i = 0; i < naturalIds.length; i++) {
+        const id = naturalIds[i];
+        const w = clamp(biomeState.biomeWeights[id] ?? 0, 0, 1);
+        const grp = this.distantBiomeRanges[id];
+        const mat = this.biomeAssets.horizonMats[id];
+        mat.opacity = w;
+        mat.color
+          .setHex(BIOME_CONFIGS[id].palette.horizonColor)
+          .lerp(_skylineEveCol, dn.eveningFactor * 0.6)
+          .lerp(_skylineNitCol, dn.nightFactor * 0.88);
+        grp.visible = w > 0.02;
+        // Gently lower incoming distant range slightly until it arrives so silhouette rises smoothly
+        grp.position.y = -(1 - w) * 18;
+      }
+      const snowW = clamp(biomeState.biomeWeights.mountain_peaks ?? 0, 0, 1);
+      this.biomeAssets.horizonSnowMat.opacity = snowW;
+    }
+
+    // Hide street cars smoothly when leaving Neon City so cars never drive through deserts/rivers
+    const showCars = bp.cityPresence > 0.25;
+    if (this.carsMesh) this.carsMesh.visible = showCars;
+    if (this.carCabinsMesh) this.carCabinsMesh.visible = showCars;
+    if (this.carHeadlightsMesh) this.carHeadlightsMesh.visible = showCars;
+    if (this.carTaillightsMesh) this.carTaillightsMesh.visible = showCars;
 
     // Light up skyscraper yellow windows & streetlamps at dusk/night!
     for (let i = 0; i < this.buildingMaterials.length; i++) {
@@ -2274,15 +2564,17 @@ export class GameEngine {
     this.lampBulbMat.emissiveIntensity = dn.lampEmissive * 1.15;
     this.lampPoolMat.opacity = clamp(dn.eveningFactor * 0.42 + dn.nightFactor * 0.9, 0, 0.92);
 
-    // Cycle avenue traffic lights (green -> yellow -> red) and brighten at night
+    // Cycle avenue traffic lights (only update emissive intensity when state/night boost changes)
     const tCycle = this.renderTime % 7.5;
-    const isGreen = tCycle < 3.8;
-    const isYellow = tCycle >= 3.8 && tCycle < 4.9;
-    const isRed = tCycle >= 4.9;
-    const boost = 1 + dn.nightFactor * 1.3;
-    this.trafficGreenMat.emissiveIntensity = (isGreen ? 1.8 : 0.08) * boost;
-    this.trafficYellowMat.emissiveIntensity = (isYellow ? 1.9 : 0.08) * boost;
-    this.trafficRedMat.emissiveIntensity = (isRed ? 1.9 : 0.08) * boost;
+    const lightState = tCycle < 3.8 ? 0 : tCycle < 4.9 ? 1 : 2;
+    const boost = Math.round((1 + dn.nightFactor * 1.3) * 20) / 20;
+    if (lightState !== this.lastTrafficLightState || boost !== this.lastTrafficBoost) {
+      this.lastTrafficLightState = lightState;
+      this.lastTrafficBoost = boost;
+      this.trafficGreenMat.emissiveIntensity = (lightState === 0 ? 1.8 : 0.08) * boost;
+      this.trafficYellowMat.emissiveIntensity = (lightState === 1 ? 1.9 : 0.08) * boost;
+      this.trafficRedMat.emissiveIntensity = (lightState === 2 ? 1.9 : 0.08) * boost;
+    }
   }
 
   private animateWorldProps(dt: number): void {
@@ -2290,12 +2582,44 @@ export class GameEngine {
     const ry = this.renderPos.y;
     const rz = this.renderPos.z;
 
-    // Keep sky dome & distant skyline & sunlight tracking interpolated hero position seamlessly
+    // Keep sky dome & distant skyline/biome ranges & sunlight tracking interpolated hero position seamlessly
     this.skyDome.position.set(rx, 0, rz);
-    this.distantSkyline.position.z = Math.floor(rz / 36) * 36;
+    const snapZ = Math.floor(rz / 36) * 36;
+    this.distantSkyline.position.z = snapZ;
+    if (this.distantBiomeRanges) {
+      this.distantBiomeRanges.mountain_valley.position.z = snapZ;
+      this.distantBiomeRanges.cactus_desert.position.z = snapZ;
+      this.distantBiomeRanges.mountain_peaks.position.z = snapZ;
+    }
     this.sunLight.position.set(rx + 55, 88, rz + 35);
     this.sunLight.target.position.set(rx, 12, rz - 20);
     this.sunLight.target.updateMatrixWorld();
+
+    // Subtle pooled ambient particles (snow in peaks, dust in desert/canyon, mist in valley)
+    if (this.gameState === 'playing' && this.biomeManager && this.particles.length > 0) {
+      const { bp } = this.getFrameBiomeData(Math.max(0, -rz));
+      const rateCap = this.isSoftwareGl ? 3 : bp.particleRate;
+      if (rateCap > 0.2) {
+        this.ambientParticleAccum += rateCap * dt;
+        while (this.ambientParticleAccum >= 1) {
+          this.ambientParticleAccum -= 1;
+          const slot = this.particles[this.particleCursor];
+          this.particleCursor = (this.particleCursor + 1) % this.MAX_PARTICLES;
+          slot.active = true;
+          slot.pos.set(
+            rx + (Math.random() - 0.5) * 44,
+            ry + (Math.random() - 0.25) * 24,
+            rz - 18 - Math.random() * 55,
+          );
+          slot.vel.set(bp.particleDriftX * (0.6 + Math.random() * 0.8), bp.particleSpeedY, 4);
+          slot.life = 1.6 + Math.random() * 1.1;
+          slot.maxLife = slot.life;
+          slot.scale = 0.45 + Math.random() * 0.4;
+          slot.color.setHex(bp.particleColor);
+          slot.ambient = true;
+        }
+      }
+    }
 
     // Update clouds independently in world space: drift naturally, fade out behind, fade in from horizon ahead
     for (let i = 0; i < this.cloudItems.length; i++) {
@@ -2346,36 +2670,43 @@ export class GameEngine {
 
     this.applyDayNightLighting();
 
-    // Update street cars + headlights & taillights with seamless continuous relative wrap
+    // Update street cars (body + cabin + lights) with seamless continuous relative wrap
     for (let i = 0; i < this.carData.length; i++) {
       const c = this.carData[i];
       c.zOffset = (c.zOffset + c.speed * c.dir * dt + 360) % 360;
       const worldSeedZ = -c.zOffset;
       const relZ = (((worldSeedZ - rz) + 280) % 360 + 360) % 360 - 280;
       const cz = rz + relZ;
-      _v1.set(c.x, 0.72, cz);
+      _v1.set(c.x, 0.52, cz);
       _quat.identity();
       _scale.set(1, 1, 1);
       _mat4.compose(_v1, _quat, _scale);
       this.carsMesh.setMatrixAt(i, _mat4);
 
-      const frontZ = cz - c.dir * 2.22;
-      const rearZ = cz + c.dir * 2.22;
-      _v1.set(c.x, 0.65, frontZ);
+      _v1.set(c.x, 1.18, cz + c.dir * 0.16);
+      _mat4.compose(_v1, _quat, _scale);
+      this.carCabinsMesh.setMatrixAt(i, _mat4);
+
+      const frontZ = cz - c.dir * 2.13;
+      const rearZ = cz + c.dir * 2.13;
+      _v1.set(c.x, 0.58, frontZ);
       _mat4.compose(_v1, _quat, _scale);
       this.carHeadlightsMesh.setMatrixAt(i, _mat4);
 
-      _v1.set(c.x, 0.68, rearZ);
+      _v1.set(c.x, 0.62, rearZ);
       _mat4.compose(_v1, _quat, _scale);
       this.carTaillightsMesh.setMatrixAt(i, _mat4);
     }
     this.carsMesh.instanceMatrix.needsUpdate = true;
+    this.carCabinsMesh.instanceMatrix.needsUpdate = true;
     this.carHeadlightsMesh.instanceMatrix.needsUpdate = true;
     this.carTaillightsMesh.instanceMatrix.needsUpdate = true;
 
-    // Spin coins, power-ups, drone rotors, wire sparks, and locked anchor using cached refs (zero getObjectByName / closures)
+    // Spin coins, power-ups, drone rotors, wire sparks, and locked anchor using cached refs (skip behind camera)
     const lockedId = this.currentLockedAnchor?.id ?? -1;
+    const cullBehindZ = rz + 14;
     for (const cv of this.chunks.values()) {
+      if (cv.data.zStart - WORLD.CHUNK_LENGTH > cullBehindZ) continue;
       const coins = cv.coinList;
       if (coins) {
         for (let i = 0; i < coins.length; i++) {
@@ -2421,6 +2752,7 @@ export class GameEngine {
         }
       }
     }
+    this.biomeAssets?.updateWaterFlow(dt);
   }
 
   private syncHeroVisuals(dt: number): void {
@@ -2557,7 +2889,7 @@ export class GameEngine {
       if (isFirstPerson) {
         _v1.set(this.webHandSide * 0.52, -0.5, -0.82).applyMatrix4(this.camera.matrixWorld);
       } else {
-        this.hero.root.updateMatrixWorld(true);
+        this.hero.root.updateMatrixWorld(false);
         const hand = this.webHandSide === 1 ? this.hero.rightHandTip : this.hero.leftHandTip;
         hand.getWorldPosition(_v1);
       }
@@ -2693,6 +3025,7 @@ export class GameEngine {
   }
 
   private getMissileWarning(): MissileWarningHUD {
+    if (this.missiles.length === 0) return EMPTY_MISSILE_WARNING;
     let closest: ActiveMissile | null = null;
     let closestDist = Infinity;
     const targets: MissileWarningHUD['targets'] = [];
@@ -2735,9 +3068,7 @@ export class GameEngine {
       }
     }
 
-    if (!closest) {
-      return { active: false, distance: 0, xOffset: 0, yOffset: 0, targets: [] };
-    }
+    if (!closest) return EMPTY_MISSILE_WARNING;
     return {
       active: true,
       distance: Math.max(0, Math.round(closestDist)),
@@ -2883,16 +3214,50 @@ export class GameEngine {
     }
   }
 
+  private updateReticleDirect(): void {
+    if (!this.onReticleUpdate) return;
+    if (this.gameState !== 'playing' || !this.currentLockedAnchor) {
+      this.onReticleUpdate(false, 0.5, 0.35, false);
+      return;
+    }
+    _proj.set(
+      this.currentLockedAnchor.pos.x,
+      this.currentLockedAnchor.pos.y,
+      this.currentLockedAnchor.pos.z,
+    );
+    _proj.project(this.camera);
+    if (_proj.z >= -1 && _proj.z <= 1) {
+      this.onReticleUpdate(
+        true,
+        clamp((_proj.x + 1) * 0.5, 0.04, 0.96),
+        clamp((1 - _proj.y) * 0.5, 0.06, 0.9),
+        this.player.isSwinging,
+      );
+    } else {
+      this.onReticleUpdate(false, 0.5, 0.35, false);
+    }
+  }
+
   private tick(): void {
     if (this.disposed || this.isHidden) return;
     const now = performance.now();
     const rawDt = (now - this.lastFrameTs) / 1000;
     this.lastFrameTs = now;
 
+    if (this.gameState === 'paused') {
+      // Skip 3D scene rendering & React HUD pushes while paused to save GPU/CPU/battery
+      this.scheduleNextFrame();
+      return;
+    }
+
     this.updateAdaptiveQuality(rawDt);
     this.updateSimulation(rawDt);
     this.renderer.render(this.scene, this.camera);
-    this.pushHud(false);
+    this.updateReticleDirect();
+
+    if (this.gameState === 'playing') {
+      this.pushHud(false);
+    }
 
     this.scheduleNextFrame();
   }
@@ -2906,12 +3271,14 @@ export class GameEngine {
     this.camera.updateProjectionMatrix();
     this.renderer.setSize(w, h);
     this.renderer.setPixelRatio(this.getEffectivePixelRatio());
+    this.updateCachedCanvasRect();
   }
 
   // Public API for React UI shell
   public startRun(): void {
     this.sound.unlock();
     this.sound.startMusic(true);
+    this._lastBiomeDist = -1;
     this.gameState = 'playing';
     this.resetWorld(false);
     document.body.dataset.state = 'playing';
@@ -2925,6 +3292,7 @@ export class GameEngine {
     if (this.gameState !== 'playing') return;
     this.gameState = 'paused';
     document.body.dataset.state = 'paused';
+    this.onReticleUpdate?.(false, 0.5, 0.35, false);
     this.sound.updateWind(0, false, false);
     this.sound.stopMusic();
     this.keys.clear();
@@ -2945,17 +3313,39 @@ export class GameEngine {
   public returnToTitle(): void {
     this.sound.stopMusic(true);
     this.sound.updateWind(0, false, false);
+    this._lastBiomeDist = -1;
     this.resetWorld(true);
     this.gameState = 'title';
     document.body.dataset.state = 'title';
+    this.onReticleUpdate?.(false, 0.5, 0.35, false);
     this.pushHud(true);
   }
 
   public updateSettings(next: GameSettings): void {
     const timeChanged = next.timeOfDay !== this.settings.timeOfDay;
+    const biomeChanged = next.biomeMode !== this.settings.biomeMode;
     this.settings = { ...next };
     this.sound.applySettings(this.settings);
-    if (timeChanged) {
+    if (biomeChanged) {
+      const lockedBiome: BiomeId | null =
+        this.settings.biomeMode === 'auto' ? null : this.settings.biomeMode;
+      if (this.gameState === 'title') {
+        // Immediately rebuild the live hero background so players preview the chosen biome
+        this.resetWorld(true);
+      } else {
+        this.biomeManager = new BiomeManager(
+          this.biomeManager.getSeed(),
+          BIOME_CONFIGS,
+          lockedBiome,
+        );
+        this._lastBiomeDist = -1;
+        this.lastAnnouncedBiome =
+          lockedBiome ??
+          this.biomeManager.getStateAtDistance(Math.max(0, -this.renderPos.z)).dominantBiome;
+        this.applyDayNightLighting();
+        this.renderer.render(this.scene, this.camera);
+      }
+    } else if (timeChanged) {
       if (this.settings.timeOfDay === 'day') this.dayCyclePhase = 0.08;
       else if (this.settings.timeOfDay === 'evening') this.dayCyclePhase = 0.34;
       else if (this.settings.timeOfDay === 'night') this.dayCyclePhase = 0.65;
@@ -2984,6 +3374,12 @@ export class GameEngine {
     this.updateSettings({ ...this.settings, muted: !this.settings.muted });
   }
 
+  public setReticleCallback(
+    cb: ((visible: boolean, x: number, y: number, isSwinging: boolean) => void) | null,
+  ): void {
+    this.onReticleUpdate = cb;
+  }
+
   public getSettings(): GameSettings {
     return { ...this.settings };
   }
@@ -2999,8 +3395,13 @@ export class GameEngine {
     this.clearChunks();
     this.clearMissiles();
     this.disposePooledMissiles();
+    this.biomePropPool?.dispose();
+    this.biomePropPool = null;
+    this.distantBiomeRanges = null;
     this.currentLockedAnchor = null;
     disposeObjectResources(this.scene);
+    this.biomeAssets?.dispose();
+    this.biomeAssets = null;
     this.sunLight?.dispose();
     this.envRT?.dispose();
     this.envRT = null;
@@ -3057,6 +3458,13 @@ export function loadSavedSettings(defaults: GameSettings): GameSettings {
     const parsed = JSON.parse(raw) as Partial<GameSettings>;
     const validModes: GameMode[] = ['classic', 'chill'];
     const validTimes: TimeOfDayMode[] = ['auto', 'day', 'evening', 'night'];
+    const validBiomes: BiomeMode[] = [
+      'auto',
+      'neon_city',
+      'mountain_valley',
+      'cactus_desert',
+      'mountain_peaks',
+    ];
     return {
       perspective:
         parsed.perspective === 'first-person' ? 'first-person' : 'third-person',
@@ -3065,6 +3473,10 @@ export function loadSavedSettings(defaults: GameSettings): GameSettings {
         parsed.timeOfDay && validTimes.includes(parsed.timeOfDay)
           ? parsed.timeOfDay
           : defaults.timeOfDay,
+      biomeMode:
+        parsed.biomeMode && validBiomes.includes(parsed.biomeMode)
+          ? parsed.biomeMode
+          : defaults.biomeMode,
       muted: Boolean(parsed.muted),
       musicVolume:
         typeof parsed.musicVolume === 'number'

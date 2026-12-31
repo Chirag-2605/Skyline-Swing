@@ -103,6 +103,41 @@ export function SettingsPanel({
             </div>
           </div>
 
+          {/* World Biome selection */}
+          <div>
+            <div className="text-xs font-semibold text-slate-300 mb-2">
+              World Biome
+            </div>
+            <div
+              className="grid grid-cols-5 gap-1 p-1 rounded-lg bg-slate-900/90 border border-slate-700/70"
+              role="group"
+              aria-label="World biome"
+            >
+              {(
+                [
+                  { value: 'auto', label: 'Auto', activeClass: 'bg-sky-400 text-slate-950 shadow' },
+                  { value: 'neon_city', label: 'City', activeClass: 'bg-cyan-400 text-slate-950 shadow' },
+                  { value: 'mountain_valley', label: 'Valley', activeClass: 'bg-emerald-400 text-slate-950 shadow' },
+                  { value: 'cactus_desert', label: 'Desert', activeClass: 'bg-amber-400 text-slate-950 shadow' },
+                  { value: 'mountain_peaks', label: 'Peaks', activeClass: 'bg-slate-200 text-slate-950 shadow' },
+                ] as const
+              ).map((biome) => (
+                <button
+                  key={biome.value}
+                  type="button"
+                  onClick={() => onChange({ ...settings, biomeMode: biome.value })}
+                  className={`py-2 px-1 text-[11px] font-semibold rounded-md transition-colors cursor-pointer whitespace-nowrap ${
+                    settings.biomeMode === biome.value
+                      ? biome.activeClass
+                      : 'text-slate-300 hover:text-white hover:bg-slate-800'
+                  }`}
+                >
+                  {biome.label}
+                </button>
+              ))}
+            </div>
+          </div>
+
           {/* Perspective selection */}
           <div>
             <div className="text-xs font-semibold text-slate-300 mb-2">

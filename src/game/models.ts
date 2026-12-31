@@ -504,23 +504,37 @@ export function createAnchorMesh(
   const g = new THREE.Group();
   const s = getSharedAssets();
 
-  // Mounting arm anchored cleanly into the skyscraper facade(s) with zero floating ends
+  // Mounting hardware anchored cleanly into the skyscraper facade(s) with sleek silhouette
   if (side !== 0) {
     const wallX = side * 23.0; // embeds cleanly past CANYON_HALF_WIDTH (19) + max building setback (2.2)
     const armLen = Math.max(6, Math.abs(wallX - anchorX));
     const armCenterLocal = (wallX - anchorX) * 0.5;
-    addBox(g, armLen, 0.58, 0.58, kind === 'crane' ? hazardMat : s.steelMat, armCenterLocal, 0.35, 0, s);
+    addBox(g, armLen, 0.28, 0.28, kind === 'crane' ? hazardMat : s.steelMat, armCenterLocal, 0.32, 0, s);
 
-    const braceLen = armLen * 0.7;
-    const brace = addBox(g, braceLen, 0.28, 0.28, s.steelMat, armCenterLocal + side * (armLen * 0.14), 1.45, 0, s);
-    brace.rotation.z = side * 0.32;
+    const stayLen = armLen * 0.72;
+    const stay = addBox(g, stayLen, 0.14, 0.14, s.steelMat, armCenterLocal + side * (armLen * 0.14), 1.4, 0, s);
+    stay.rotation.z = side * 0.31;
+
+    // Small collar clamp above anchor hub
+    const clamp = new THREE.Mesh(s.unitCyl8, s.darkSteel);
+    clamp.scale.set(0.14, 0.42, 0.14);
+    clamp.position.set(0, 0.24, 0);
+    g.add(clamp);
   } else {
-    // Overhead truss bar centered at world x=0 spanning cleanly into both canyon walls
-    addBox(g, 50, 0.72, 0.72, s.steelMat, -anchorX, 1.38, 0, s);
-    const stem = new THREE.Mesh(s.unitCyl8, s.steelMat);
-    stem.scale.set(0.18, 1.45, 0.18);
-    stem.position.set(0, 0.72, 0);
-    g.add(stem);
+    // Single sleek overhead tension cable spanning well past widened alley recesses
+    const cable = new THREE.Mesh(s.unitCyl8, s.darkSteel);
+    cable.rotation.z = Math.PI / 2;
+    cable.scale.set(0.11, 76, 0.11);
+    cable.position.set(-anchorX, 1.42, 0);
+    g.add(cable);
+
+    const hanger = new THREE.Mesh(s.unitCyl8, s.steelMat);
+    hanger.scale.set(0.08, 1.42, 0.08);
+    hanger.position.set(0, 0.71, 0);
+    g.add(hanger);
+
+    const yoke = addBox(g, 0.42, 0.22, 0.22, s.darkSteel, 0, 1.42, 0, s);
+    yoke.castShadow = false;
   }
 
   // Diegetic golden grappling beacon sphere + collar ring

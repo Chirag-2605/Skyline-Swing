@@ -1,6 +1,7 @@
 import {
   AnchorData,
   AnchorKind,
+  BiomeId,
   BuildingData,
   ChunkData,
   CoinData,
@@ -11,6 +12,7 @@ import {
   WORLD,
 } from './types';
 import { computeDifficulty } from './physics';
+import { pickWeightedObstacleKind } from './biomes';
 
 const POWERUP_TYPES: PowerUpType[] = [
   'magnet',
@@ -79,12 +81,21 @@ export function generateChunk(
   index: number,
   rng: SeededRng,
   gen: GeneratorState,
-  options: { chill?: boolean } = {},
+  options: {
+    chill?: boolean;
+    biome?: BiomeId;
+    nextBiome?: BiomeId;
+    biomeBlend?: number;
+  } = {},
 ): ChunkData {
   const zStart = -index * WORLD.CHUNK_LENGTH;
   const zEnd = zStart - WORLD.CHUNK_LENGTH;
   const distanceMeters = Math.max(0, -zStart);
   const diff = computeDifficulty(distanceMeters, Boolean(options.chill));
+  const biome: BiomeId = options.biome ?? 'neon_city';
+  const nextBiome: BiomeId = options.nextBiome ?? biome;
+  const biomeBlend = Math.max(0, Math.min(1, options.biomeBlend ?? 0));
+  const obstacleBiome: BiomeId = biomeBlend >= 0.5 ? nextBiome : biome;
 
   const buildings: BuildingData[] = [];
   const anchors: AnchorData[] = [];
@@ -92,36 +103,50 @@ export function generateChunk(
   const coins: CoinData[] = [];
   const powerUps: PowerUpData[] = [];
 
-  // 1. Buildings on both sides of the canyon
-  for (const side of [-1, 1] as const) {
-    let cursorZ = zStart;
-    while (cursorZ > zEnd + 1) {
-      const depth = rng.range(18, 28);
-      const actualDepth = Math.min(depth, cursorZ - zEnd);
-      if (actualDepth < 8) break;
-      const width = rng.range(14, 24);
-      const height = rng.range(50, 102); // tall enough to cleanly anchor high 46m rooftop pulls
-      const x = side * (WORLD.CANYON_HALF_WIDTH + width * 0.5 + rng.range(0, 2.2));
-      const z = cursorZ - actualDepth * 0.5;
-      const hasBillboard = rng.next() < 0.42;
+  // 1. Buildings on both sides of the canyon (Neon City & smooth transition zones out of/into the city)
+  const cityWeight =
+    biome === 'neon_city' && nextBiome === 'neon_city'
+      ? 1
+      : biome === 'neon_city'
+      ? 1 - biomeBlend
+      : nextBiome === 'neon_city'
+      ? biomeBlend
+      : 0;
+  if (cityWeight > 0.08) {
+    for (const side of [-1, 1] as const) {
+      let cursorZ = zStart;
+      while (cursorZ > zEnd + 1) {
+        const depth = rng.range(18, 28);
+        const actualDepth = Math.min(depth, cursorZ - zEnd);
+        if (actualDepth < 8) break;
+        const width = rng.range(14, 24);
+        const heightScale = 0.58 + 0.42 * cityWeight;
+        const height = rng.range(50, 102) * heightScale; // tall enough to cleanly anchor high rooftop pulls
+        const x = side * (WORLD.CANYON_HALF_WIDTH + width * 0.5 + rng.range(0, 2.2));
+        const z = cursorZ - actualDepth * 0.5;
+        const keepBuilding = cityWeight >= 0.85 || rng.next() < cityWeight;
 
-      buildings.push({
-        side,
-        x,
-        z,
-        width,
-        height,
-        depth: actualDepth,
-        styleIndex: rng.int(0, 5),
-        hasSpire: height > 65 && rng.next() < 0.45,
-        hasWaterTower: height < 62 && rng.next() < 0.35,
-        hasBillboard,
-        billboardY: rng.range(14, Math.min(30, height - 10)),
-        billboardColor: rng.pick(BILLBOARD_COLORS),
-        hasPenthouse: rng.next() < 0.65,
-      });
+        if (keepBuilding) {
+          const hasBillboard = rng.next() < 0.15 * cityWeight;
+          buildings.push({
+            side,
+            x,
+            z,
+            width,
+            height,
+            depth: actualDepth,
+            styleIndex: rng.int(0, 5),
+            hasSpire: height > 65 && rng.next() < 0.36,
+            hasWaterTower: height < 62 && rng.next() < 0.25,
+            hasBillboard,
+            billboardY: rng.range(16, Math.min(30, Math.max(17, height - 12))),
+            billboardColor: rng.pick(BILLBOARD_COLORS),
+            hasPenthouse: rng.next() < 0.55,
+          });
+        }
 
-      cursorZ -= actualDepth + rng.range(1.2, 3.0);
+        cursorZ -= actualDepth + rng.range(4.2, 8.2);
+      }
     }
   }
 
@@ -268,8 +293,12 @@ export function generateChunk(
               ...(allowPortal ? (['portal'] as const) : []),
             ];
 
-      const filteredPool = basePool.filter((k) => k !== gen.lastObstacleKind);
-      const kind = rng.pick(filteredPool.length > 0 ? filteredPool : basePool);
+      const kind = pickWeightedObstacleKind(
+        basePool,
+        obstacleBiome,
+        gen.lastObstacleKind,
+        rng.next(),
+      );
       gen.lastObstacleKind = kind;
       if (kind === 'bridge') spawnedBridgeInChunk = true;
       if (kind === 'wire') spawnedWireInChunk = true;
@@ -398,6 +427,11 @@ export function generateChunk(
         });
       }
 
+      // Tag the most recently pushed obstacle with the active biome visual style
+      if (obstacles.length > 0) {
+        obstacles[obstacles.length - 1].visualStyle = obstacleBiome;
+      }
+
       gen.lastObstacleZ = oz;
       gen.lastObstacleY = oy;
     }
@@ -460,5 +494,8 @@ export function generateChunk(
     obstacles,
     coins,
     powerUps,
+    biome,
+    nextBiome,
+    biomeBlend,
   };
 }

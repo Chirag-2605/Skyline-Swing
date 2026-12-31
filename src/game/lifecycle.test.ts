@@ -14,6 +14,12 @@ import { AnchorKind, ObstacleBox, ObstacleKind, PowerUpType, WORLD } from './typ
 import { createGeneratorState, SeededRng } from './generator';
 import { computeDifficulty } from './physics';
 import { CityTextures } from './textures';
+import { BiomeManager } from './biomes';
+import {
+  BiomeSceneAssets,
+  createDistantBiomeRanges,
+  WorldObjectPool,
+} from './biomeScenery';
 
 function makeObstacle(kind: ObstacleKind, id: number): ObstacleBox {
   if (kind === 'portal') {
@@ -747,4 +753,159 @@ test('updateSimulation interpolates renderPos smoothly at 220 km/h across 120 Hz
     prevRenderTime = stub.renderTime as number;
   }
 });
+
+test('GameEngine biome chunk progression recycles pooled props and disposes shared biome assets once', () => {
+  const scene = new THREE.Scene();
+  const biomeAssets = new BiomeSceneAssets();
+  const biomePropPool = new WorldObjectPool(biomeAssets, 80);
+  const distantBiomeRanges = createDistantBiomeRanges(biomeAssets);
+  Object.values(distantBiomeRanges).forEach((g) => scene.add(g));
+  const biomeManager = new BiomeManager(4242);
+
+  let assetsDisposes = 0;
+  const origAssetsDispose = biomeAssets.dispose.bind(biomeAssets);
+  biomeAssets.dispose = () => {
+    assetsDisposes += 1;
+    origAssetsDispose();
+  };
+
+  let pineGeoDisposes = 0;
+  const origPineDispose = biomeAssets.unitCone6.dispose.bind(biomeAssets.unitCone6);
+  biomeAssets.unitCone6.dispose = () => {
+    pineGeoDisposes += 1;
+    origPineDispose();
+  };
+
+  const markShared = <T extends THREE.BufferGeometry | THREE.Material>(o: T): T => {
+    o.userData.sharedResource = true;
+    return o;
+  };
+  const emptyTex = new THREE.Texture() as unknown as THREE.CanvasTexture;
+  const textures: CityTextures = {
+    facades: [emptyTex],
+    facadeEmissives: [emptyTex],
+    billboards: [emptyTex],
+    vintageSigns: [emptyTex],
+    gantrySign: emptyTex,
+    road: emptyTex,
+    hazardStripe: emptyTex,
+    contactShadow: emptyTex,
+    lampPool: emptyTex,
+    celestialGlow: emptyTex,
+    webSplat: emptyTex,
+    skyBackdrop: emptyTex,
+    dispose: () => {
+      emptyTex.dispose();
+    },
+  };
+  const sharedMat = markShared(new THREE.MeshStandardMaterial());
+  const sharedGeo = markShared(new THREE.BoxGeometry(1, 1, 1));
+  const engine = Object.create(GameEngine.prototype) as Record<string, unknown> & {
+    ensureChunk: (idx: number) => void;
+    manageChunks: () => void;
+    dispose: () => void;
+    chunks: Map<number, { data: { biome?: string }; group: THREE.Group; pooledProps?: THREE.Group[] }>;
+  };
+
+  Object.assign(engine, {
+    container: {},
+    disposed: false,
+    frameId: 0,
+    resizeObserver: { disconnect: () => {} },
+    boundCleanup: [],
+    sound: { dispose: () => {} },
+    renderer: { domElement: { parentElement: null }, renderLists: { dispose: () => {} }, dispose: () => {} },
+    scene,
+    camera: new THREE.PerspectiveCamera(64, 16 / 9, 0.2, 520),
+    textures,
+    envRT: null,
+    sunLight: null,
+    cloudMat: markShared(new THREE.MeshStandardMaterial()),
+    cloudItems: [],
+    windStreaks: [],
+    biomeAssets,
+    biomePropPool,
+    biomeManager,
+    distantBiomeRanges,
+    buildingMaterials: [sharedMat],
+    billboardMaterials: [sharedMat],
+    lampBulbMat: sharedMat,
+    lampPoolMat: sharedMat,
+    trafficRedMat: sharedMat,
+    trafficYellowMat: sharedMat,
+    trafficGreenMat: sharedMat,
+    roofMat: sharedMat,
+    darkTrimMat: sharedMat,
+    hazardMat: sharedMat,
+    roadMat: sharedMat,
+    beaconMat: sharedMat,
+    sharedRoadGeo: markShared(new THREE.PlaneGeometry(36, WORLD.CHUNK_LENGTH)),
+    sharedLampPoleGeo: sharedGeo,
+    sharedLampBulbGeo: sharedGeo,
+    sharedLampPoolGeo: sharedGeo,
+    sharedTrafficMastGeo: sharedGeo,
+    sharedTrafficArmGeo: sharedGeo,
+    sharedTrafficHousingGeo: sharedGeo,
+    sharedTrafficLensGeo: sharedGeo,
+    sharedBeaconGeo: sharedGeo,
+    sharedUnitBoxGeo: sharedGeo,
+    sharedUnitCyl10Geo: sharedGeo,
+    sharedUnitCyl6Geo: sharedGeo,
+    sharedUnitCone10Geo: sharedGeo,
+    sharedMarkerOuterGeo: sharedGeo,
+    sharedMarkerInnerGeo: sharedGeo,
+    sharedMarkerOuterMat: sharedMat,
+    sharedMarkerInnerMat: sharedMat,
+    chunks: new Map(),
+    missiles: [],
+    missilePool: [],
+    rng: new SeededRng(4242),
+    genState: createGeneratorState(),
+    settings: { mode: 'classic', perspective: 'third-person', timeOfDay: 'day', biomeMode: 'auto', muted: true, musicVolume: 0, sfxVolume: 0, sensitivity: 1 },
+    gameState: 'playing',
+    player: { pos: { x: 0, y: 18, z: 0 } },
+    currentLockedAnchor: null,
+  });
+
+  const seenBiomes = new Set<string>();
+  // Advance ~4,800m (75 chunks) crossing Neon City -> Mountain Valley -> Cactus Desert
+  for (let idx = 0; idx < 75; idx++) {
+    (engine.player as { pos: { z: number } }).pos.z = -(idx * WORLD.CHUNK_LENGTH + 10);
+    engine.manageChunks();
+    engine.chunks.forEach((cv) => {
+      if (cv.data.biome) seenBiomes.add(cv.data.biome);
+    });
+    // Shared biome geometries must NEVER be disposed during active chunk eviction
+    assert.equal(pineGeoDisposes, 0, `unitCone6 disposed early at chunk ${idx}`);
+  }
+
+  assert.ok(seenBiomes.has('neon_city'), 'Expected neon_city chunks');
+  assert.ok(seenBiomes.has('mountain_valley'), 'Expected mountain_valley chunks');
+  assert.ok(engine.chunks.size <= WORLD.VISIBLE_CHUNKS_AHEAD + WORLD.VISIBLE_CHUNKS_BEHIND + 2);
+  assert.ok(biomePropPool.getPooledCount() > 0, 'Expected evicted biome props to be returned to pool');
+  // 75 chunks * ~20 props/chunk would create ~1,500 props without pooling; pooling keeps it well under 500 across 2 biomes
+  assert.ok(
+    biomePropPool.totalCreated < 500,
+    `Expected strong pool reuse across 75 chunks, created ${biomePropPool.totalCreated}`,
+  );
+
+  // Final dispose must be idempotent and release shared biome assets once
+  const prevCAF = (globalThis as { cancelAnimationFrame?: unknown }).cancelAnimationFrame;
+  const prevWin = (globalThis as { window?: unknown }).window;
+  (globalThis as { cancelAnimationFrame: (id: number) => void }).cancelAnimationFrame = () => {};
+  (globalThis as { window: { clearTimeout: (id: number) => void } }).window = { clearTimeout: () => {} };
+  try {
+    engine.dispose();
+    engine.dispose();
+  } finally {
+    if (prevCAF === undefined) delete (globalThis as { cancelAnimationFrame?: unknown }).cancelAnimationFrame;
+    else (globalThis as { cancelAnimationFrame: unknown }).cancelAnimationFrame = prevCAF;
+    if (prevWin === undefined) delete (globalThis as { window?: unknown }).window;
+    else (globalThis as { window: unknown }).window = prevWin;
+  }
+  assert.equal(assetsDisposes, 1, 'BiomeSceneAssets.dispose must run exactly once');
+  assert.equal(pineGeoDisposes, 1, 'unitCone6 must be disposed exactly once');
+  assert.equal(biomePropPool.getPooledCount(), 0);
+});
+
 

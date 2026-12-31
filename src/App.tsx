@@ -1,18 +1,22 @@
 import { useEffect, useRef, useState } from 'react';
 import {
   AlertTriangle,
+  Building2,
   Eye,
   Flame,
   Heart,
   Leaf,
   Moon,
+  Mountain,
   Pause,
   Play,
+  Pyramid,
   RotateCcw,
   Settings,
   Sparkles,
   Sun,
   Sunset,
+  Trees,
   Trophy,
   Volume2,
   VolumeX,
@@ -21,6 +25,7 @@ import { CoinIcon, PowerUpIcon, TitleLockup } from './components/GameIcons';
 import { SettingsPanel } from './components/SettingsPanel';
 import { GameEngine, loadSavedSettings } from './game/GameEngine';
 import {
+  BiomeMode,
   DEFAULT_SETTINGS,
   GameMode,
   GameSettings,
@@ -57,6 +62,9 @@ const INITIAL_HUD: HudSnapshot = {
 export default function App() {
   const mountRef = useRef<HTMLDivElement | null>(null);
   const engineRef = useRef<GameEngine | null>(null);
+  const reticleRef = useRef<HTMLDivElement | null>(null);
+  const reticlePolyRef = useRef<SVGPolygonElement | null>(null);
+  const reticleDotRef = useRef<SVGCircleElement | null>(null);
 
   const [settings, setSettings] = useState<GameSettings>(() =>
     loadSavedSettings(DEFAULT_SETTINGS),
@@ -72,6 +80,14 @@ export default function App() {
     const saved = loadSavedSettings(DEFAULT_SETTINGS);
     const modeParam = params.get('mode') as GameMode | null;
     const timeParam = params.get('time') as TimeOfDayMode | null;
+    const biomeParam = params.get('biome') as BiomeMode | null;
+    const validBiomes: BiomeMode[] = [
+      'auto',
+      'neon_city',
+      'mountain_valley',
+      'cactus_desert',
+      'mountain_peaks',
+    ];
     const initialSettings: GameSettings = {
       ...saved,
       mode: modeParam === 'chill' || modeParam === 'classic' ? modeParam : saved.mode,
@@ -79,6 +95,8 @@ export default function App() {
         timeParam === 'day' || timeParam === 'evening' || timeParam === 'night' || timeParam === 'auto'
           ? timeParam
           : saved.timeOfDay,
+      biomeMode:
+        biomeParam && validBiomes.includes(biomeParam) ? biomeParam : saved.biomeMode,
     };
     setSettings(initialSettings);
 
@@ -89,6 +107,29 @@ export default function App() {
       },
       initialSettings,
     );
+    let lastReticleVisible = false;
+    let lastReticleSwinging: boolean | null = null;
+    engine.setReticleCallback((visible, x, y, swinging) => {
+      const el = reticleRef.current;
+      if (!el) return;
+      if (!visible) {
+        if (lastReticleVisible) {
+          el.style.opacity = '0';
+          lastReticleVisible = false;
+        }
+        return;
+      }
+      if (!lastReticleVisible || swinging !== lastReticleSwinging) {
+        el.style.opacity = swinging ? '0.92' : '0.84';
+        const poly = reticlePolyRef.current;
+        const dot = reticleDotRef.current;
+        if (poly) poly.setAttribute('stroke', swinging ? '#38bdf8' : '#fde047');
+        if (dot) dot.setAttribute('fill', swinging ? '#38bdf8' : '#f59e0b');
+        lastReticleVisible = true;
+        lastReticleSwinging = swinging;
+      }
+      el.style.transform = `translate3d(${(x * 100).toFixed(2)}vw, ${(y * 100).toFixed(2)}vh, 0) translate(-50%, -50%)`;
+    });
     engineRef.current = engine;
 
     if (params.get('autostart') === '1') {
@@ -96,6 +137,7 @@ export default function App() {
     }
 
     return () => {
+      engine.setReticleCallback(null);
       engine.dispose();
       engineRef.current = null;
     };
@@ -183,36 +225,36 @@ export default function App() {
         </div>
       )}
 
-      {/* Diegetic Anchor Lock-On Reticle during active play */}
-      {isPlaying && hud.lockReticle.visible && (
-        <div
-          className="pointer-events-none fixed z-10 -translate-x-1/2 -translate-y-1/2 transition-transform duration-75"
-          style={{
-            left: `${Math.max(4, Math.min(96, hud.lockReticle.x * 100))}%`,
-            top: `${Math.max(6, Math.min(90, hud.lockReticle.y * 100))}%`,
-          }}
-          aria-hidden="true"
+      {/* Diegetic Anchor Lock-On Reticle driven directly at 60/120fps via GPU transform (zero React re-renders) */}
+      <div
+        ref={reticleRef}
+        className="pointer-events-none fixed left-0 top-0 z-10 will-change-transform transition-opacity duration-75"
+        style={{
+          opacity: 0,
+          transform: 'translate3d(50vw, 35vh, 0) translate(-50%, -50%)',
+        }}
+        aria-hidden="true"
+      >
+        <svg
+          viewBox="0 0 44 44"
+          className="w-9 h-9 sm:w-11 sm:h-11 overflow-visible"
         >
-          <svg
-            viewBox="0 0 44 44"
-            className="w-9 h-9 sm:w-11 sm:h-11 overflow-visible"
-          >
-            <polygon
-              points="22,3 41,22 22,41 3,22"
-              fill="none"
-              stroke={hud.isSwinging ? '#38bdf8' : '#fde047'}
-              strokeWidth="2.4"
-              opacity={hud.isSwinging ? '0.9' : '0.82'}
-            />
-            <circle
-              cx="22"
-              cy="22"
-              r="3.2"
-              fill={hud.isSwinging ? '#38bdf8' : '#f59e0b'}
-            />
-          </svg>
-        </div>
-      )}
+          <polygon
+            ref={reticlePolyRef}
+            points="22,3 41,22 22,41 3,22"
+            fill="none"
+            stroke="#fde047"
+            strokeWidth="2.4"
+          />
+          <circle
+            ref={reticleDotRef}
+            cx="22"
+            cy="22"
+            r="3.2"
+            fill="#f59e0b"
+          />
+        </svg>
+      </div>
 
       {/* Red Target Mark on the player's plane showing where each rear missile will cross */}
       {isPlaying &&
@@ -436,6 +478,41 @@ export default function App() {
                   </button>
                 ))}
               </div>
+
+              {/* Clean 5-column Biome selector dock */}
+              <div
+                className="w-full [@media(max-height:500px)]:w-auto [@media(max-height:500px)]:flex gap-1 p-1 rounded-xl shadow-lg grid grid-cols-5"
+                style={{
+                  backgroundColor: 'rgba(15, 23, 42, 0.82)',
+                  border: '2px solid rgba(15, 23, 42, 0.95)',
+                }}
+                role="group"
+                aria-label="World biome"
+              >
+                {(
+                  [
+                    { value: 'auto', label: 'Auto', Icon: Sparkles, activeClass: 'bg-sky-400 text-slate-950 shadow-[inset_0_-2px_0_rgba(12,74,110,0.45)]' },
+                    { value: 'neon_city', label: 'City', Icon: Building2, activeClass: 'bg-cyan-400 text-slate-950 shadow-[inset_0_-2px_0_rgba(21,94,117,0.45)]' },
+                    { value: 'mountain_valley', label: 'Valley', Icon: Trees, activeClass: 'bg-emerald-400 text-slate-950 shadow-[inset_0_-2px_0_rgba(6,95,70,0.45)]' },
+                    { value: 'cactus_desert', label: 'Desert', Icon: Pyramid, activeClass: 'bg-amber-400 text-slate-950 shadow-[inset_0_-2px_0_rgba(146,64,14,0.45)]' },
+                    { value: 'mountain_peaks', label: 'Peaks', Icon: Mountain, activeClass: 'bg-slate-200 text-slate-950 shadow-[inset_0_-2px_0_rgba(51,65,85,0.45)]' },
+                  ] as const
+                ).map(({ value, label, Icon, activeClass }) => (
+                  <button
+                    key={value}
+                    type="button"
+                    onClick={() => handleSettingsChange({ ...settings, biomeMode: value })}
+                    className={`flex flex-col [@media(max-height:500px)]:flex-row items-center justify-center gap-0.5 [@media(max-height:500px)]:gap-1 py-1.5 px-1 [@media(max-height:500px)]:px-2 rounded-lg text-[10px] [@media(max-height:500px)]:text-[11px] font-display font-bold uppercase tracking-wide transition-all cursor-pointer whitespace-nowrap leading-none ${
+                      settings.biomeMode === value
+                        ? activeClass
+                        : 'text-slate-300 hover:text-white'
+                    }`}
+                  >
+                    <Icon className="w-3.5 h-3.5 shrink-0" />
+                    <span>{label}</span>
+                  </button>
+                ))}
+              </div>
             </div>
 
             {/* Minimal touch hint right inside the bottom safe area */}
@@ -591,7 +668,7 @@ export default function App() {
               >
                 <div className="w-16 sm:w-24 h-2 rounded-full bg-slate-800 border border-slate-600/70 relative overflow-hidden">
                   <div
-                    className={`h-full transition-all duration-100 rounded-full ${
+                    className={`h-full w-full origin-left transition-transform duration-100 rounded-full will-change-transform ${
                       hud.speedKmh >= 170
                         ? 'bg-rose-500'
                         : hud.speedKmh >= 120
@@ -599,7 +676,7 @@ export default function App() {
                           : 'bg-emerald-400'
                     }`}
                     style={{
-                      width: `${Math.min(100, Math.round(hud.speedRatio * 100))}%`,
+                      transform: `scaleX(${Math.min(1, Math.max(0, hud.speedRatio))})`,
                     }}
                   />
                   {/* 170 km/h wind-rush redline tick */}
@@ -635,8 +712,11 @@ export default function App() {
                       </span>
                       <div className="w-10 h-1.5 rounded-full bg-slate-700 overflow-hidden">
                         <div
-                          className="h-full"
-                          style={{ width: `${pct}%`, backgroundColor: meta.color }}
+                          className="h-full w-full origin-left will-change-transform"
+                          style={{
+                            transform: `scaleX(${pct / 100})`,
+                            backgroundColor: meta.color,
+                          }}
                         />
                       </div>
                       <span className="font-display text-[11px] text-slate-200 tabular-nums w-5 text-right">

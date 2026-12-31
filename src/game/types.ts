@@ -22,6 +22,14 @@ export type ObstacleKind =
   | 'billboard'
   | 'portal';
 
+export type BiomeId =
+  | 'neon_city'
+  | 'mountain_valley'
+  | 'cactus_desert'
+  | 'mountain_peaks';
+
+export type BiomeMode = 'auto' | BiomeId;
+
 export type AnchorKind = 'pole' | 'crane' | 'bridge' | 'billboard' | 'roof';
 
 export interface Vec3 {
@@ -73,6 +81,7 @@ export interface ObstacleBox {
   hit?: boolean;
   portalHole?: { halfW: number; halfH: number };
   threaded?: boolean;
+  visualStyle?: BiomeId;
 }
 
 export interface CoinData {
@@ -113,12 +122,16 @@ export interface ChunkData {
   obstacles: ObstacleBox[];
   coins: CoinData[];
   powerUps: PowerUpData[];
+  biome?: BiomeId;
+  nextBiome?: BiomeId;
+  biomeBlend?: number;
 }
 
 export interface GameSettings {
   perspective: PerspectiveMode;
   mode: GameMode;
   timeOfDay: TimeOfDayMode;
+  biomeMode: BiomeMode;
   muted: boolean;
   musicVolume: number;
   sfxVolume: number;
@@ -222,6 +235,7 @@ export const DEFAULT_SETTINGS: GameSettings = {
   perspective: 'third-person',
   mode: 'classic',
   timeOfDay: 'auto',
+  biomeMode: 'auto',
   muted: false,
   musicVolume: 0.35,
   sfxVolume: 0.75,

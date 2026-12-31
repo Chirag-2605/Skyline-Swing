@@ -17,12 +17,12 @@ export interface CityTextures {
 }
 
 const FACADE_PALETTES = [
-  { base: '#3d5066', frame: '#29384a', lit: '#ffe3b3', sky: '#7faed4', accent: '#5a708a' }, // cool steel glass
-  { base: '#c7b8a3', frame: '#8a7a67', lit: '#fff0d4', sky: '#9ec0d9', accent: '#a8957f' }, // warm limestone tower
-  { base: '#2c3d52', frame: '#1b2838', lit: '#ffd796', sky: '#6594bd', accent: '#425975' }, // navy curtain wall
-  { base: '#8c6252', frame: '#5e3d31', lit: '#ffe8bf', sky: '#90aec2', accent: '#a67a68' }, // architectural terracotta
-  { base: '#556878', frame: '#394957', lit: '#ffebc2', sky: '#8ab8db', accent: '#6d8396' }, // slate modern office
-  { base: '#d4cfc7', frame: '#9e978d', lit: '#fff2d9', sky: '#a9cadf', accent: '#bdb5a8' }, // sunlit concrete tower
+  { base: '#394b5e', frame: '#243140', lit: '#f5dcb0', sky: '#7098b8', accent: '#4e6378' }, // cool steel curtain wall
+  { base: '#c2b6a4', frame: '#8a7e6e', lit: '#f5e8ce', sky: '#8faabf', accent: '#a89c8a' }, // warm architectural limestone
+  { base: '#273547', frame: '#182330', lit: '#f2cf94', sky: '#557b9e', accent: '#394b63' }, // deep midnight glass
+  { base: '#876355', frame: '#593f35', lit: '#f3ddc0', sky: '#809cb0', accent: '#9c7868' }, // muted architectural terracotta
+  { base: '#4c5e6d', frame: '#32414d', lit: '#f5e2ba', sky: '#789cb8', accent: '#627585' }, // slate modern office
+  { base: '#cbc6bd', frame: '#948e84', lit: '#f7ead0', sky: '#96b3c7', accent: '#b3ada3' }, // warm concrete tower
 ];
 
 function createFacadeTexture(
@@ -47,11 +47,11 @@ function createFacadeTexture(
   ctx.fillStyle = palette.base;
   ctx.fillRect(0, 0, w, h);
 
-  // Subtle vertical structural pilasters
-  const cols = 6;
-  const rows = 14;
-  const padX = 6;
-  const padY = 8;
+  // Subtle vertical structural pilasters + finer curtain-wall grid
+  const cols = 8;
+  const rows = 18;
+  const padX = 3.5;
+  const padY = 5.5;
   const cellW = w / cols;
   const cellH = h / rows;
 
@@ -62,59 +62,84 @@ function createFacadeTexture(
   };
 
   for (let r = 0; r < rows; r++) {
-    // Horizontal floor slab band
+    const isMechanicalBand = r === 0 || r === 9;
+    // Floor spandrel band with subtle tonal variation
+    const spandrelAlpha = 0.25 + (r % 2) * 0.08;
     ctx.fillStyle = palette.frame;
-    ctx.fillRect(0, r * cellH, w, 4);
+    ctx.fillRect(0, r * cellH, w, isMechanicalBand ? cellH * 0.55 : 4.5);
+    ctx.fillStyle = `rgba(0,0,0,${spandrelAlpha * 0.35})`;
+    ctx.fillRect(0, r * cellH + 4.5, w, 2);
+
+    // Subtle mechanical louver band for architectural rhythm
+    if (isMechanicalBand) {
+      ctx.fillStyle = palette.accent;
+      ctx.fillRect(0, r * cellH + 2, w, cellH * 0.36);
+      ctx.fillStyle = 'rgba(0,0,0,0.22)';
+      for (let ly = 4; ly < cellH * 0.38; ly += 4) {
+        ctx.fillRect(0, r * cellH + ly, w, 1.2);
+      }
+      continue;
+    }
 
     for (let c = 0; c < cols; c++) {
       const wx = c * cellW + padX;
       const wy = r * cellH + padY;
       const ww = cellW - padX * 2;
-      const wh = cellH - padY * 1.6;
+      const wh = cellH - padY * 1.45;
 
-      // Window recess border
+      // Subtle vertical mullion recess
       ctx.fillStyle = palette.frame;
-      ctx.fillRect(wx - 1.5, wy - 1.5, ww + 3, wh + 3);
+      ctx.fillRect(wx - 1, wy - 1, ww + 2, wh + 2);
 
       const roll = rand();
       const nightRoll = rand();
       const grad = ctx.createLinearGradient(wx, wy, wx, wy + wh);
-      if (roll < 0.24) {
-        // Warm golden interior glow
+      if (roll < 0.14) {
+        // Soft warm daylight interior hint
         grad.addColorStop(0, palette.lit);
-        grad.addColorStop(1, '#e6b877');
-      } else if (roll < 0.72) {
-        // Daylight sky reflection glass
+        grad.addColorStop(1, palette.accent);
+      } else if (roll < 0.68) {
+        // Calm architectural sky glass reflection
         grad.addColorStop(0, palette.sky);
         grad.addColorStop(1, palette.accent);
       } else {
-        // Shaded glass
+        // Shaded recessed glass
         grad.addColorStop(0, palette.frame);
         grad.addColorStop(1, palette.base);
       }
       ctx.fillStyle = grad;
       ctx.fillRect(wx, wy, ww, wh);
 
-      // Night emissive yellow interior window lighting (~56% of windows glow warmly)
-      if (roll < 0.24 || nightRoll < 0.44) {
+      // Subtle vertical glass divider inside wider bay
+      ctx.fillStyle = 'rgba(0,0,0,0.12)';
+      ctx.fillRect(wx + ww * 0.5, wy, 1, wh);
+
+      // Balanced night emissive lighting (~36% warm cozy glow)
+      if (roll < 0.13 || nightRoll < 0.28) {
         const emGrad = emCtx.createLinearGradient(wx, wy, wx, wy + wh);
-        if (nightRoll < 0.16) {
-          // Cozy deep amber apartment glow
-          emGrad.addColorStop(0, '#ffd470');
-          emGrad.addColorStop(1, '#f59e0b');
+        if (nightRoll < 0.12) {
+          // Warm amber apartment tone
+          emGrad.addColorStop(0, '#ffcf70');
+          emGrad.addColorStop(1, '#e89b2d');
         } else {
-          // Crisp warm yellow office light
-          emGrad.addColorStop(0, '#fff3b0');
-          emGrad.addColorStop(1, '#facc15');
+          // Soft warm ivory office light
+          emGrad.addColorStop(0, '#fff0c2');
+          emGrad.addColorStop(1, '#f0c45d');
         }
         emCtx.fillStyle = emGrad;
         emCtx.fillRect(wx + 1, wy + 1, ww - 2, wh - 2);
       }
 
-      // Subtle diagonal sky specular highlight
-      ctx.fillStyle = 'rgba(255,255,255,0.12)';
-      ctx.fillRect(wx + 2, wy + 2, ww * 0.35, wh - 4);
+      // Soft sky specular edge
+      ctx.fillStyle = 'rgba(255,255,255,0.08)';
+      ctx.fillRect(wx + 1.5, wy + 1.5, ww * 0.3, wh - 3);
     }
+  }
+
+  // Subtle corner shadow bands along pilasters
+  for (let c = 0; c <= cols; c++) {
+    ctx.fillStyle = 'rgba(0,0,0,0.08)';
+    ctx.fillRect(c * cellW - 0.8, 0, 1.6, h);
   }
 
   const diffuse = new THREE.CanvasTexture(canvas);
@@ -140,43 +165,71 @@ function createRoadTexture(maxAniso: number): THREE.CanvasTexture {
   canvas.height = h;
   const ctx = canvas.getContext('2d')!;
 
-  // Rich charcoal asphalt
-  ctx.fillStyle = '#333b47';
+  // Smooth matte urban charcoal asphalt
+  ctx.fillStyle = '#363d48';
   ctx.fillRect(0, 0, w, h);
 
-  // Subtle asphalt grain
-  for (let i = 0; i < 2400; i++) {
-    const x = (i * 73) % w;
-    const y = (i * 137) % h;
-    ctx.fillStyle = i % 2 === 0 ? 'rgba(255,255,255,0.04)' : 'rgba(0,0,0,0.08)';
-    ctx.fillRect(x, y, 2, 2);
+  // Subtle darker tire-track wear along each of the 4 lanes
+  const trackCenters = [w * 0.2, w * 0.36, w * 0.64, w * 0.8];
+  for (const cx of trackCenters) {
+    const trackGrad = ctx.createLinearGradient(cx - 28, 0, cx + 28, 0);
+    trackGrad.addColorStop(0, 'rgba(0,0,0,0)');
+    trackGrad.addColorStop(0.5, 'rgba(12,16,24,0.18)');
+    trackGrad.addColorStop(1, 'rgba(0,0,0,0)');
+    ctx.fillStyle = trackGrad;
+    ctx.fillRect(cx - 28, 0, 56, h);
   }
 
-  // Sidewalks / curbs on left and right
-  ctx.fillStyle = '#8b95a3';
+  // Organic seeded micro-grain (no diagonal linear-congruential artifacts)
+  let s = 42197 >>> 0;
+  const rand = () => {
+    s = (1664525 * s + 1013904223) >>> 0;
+    return s / 4294967296;
+  };
+  for (let i = 0; i < 3200; i++) {
+    const x = 52 + rand() * (w - 104);
+    const y = rand() * h;
+    const sz = 1 + rand() * 1.4;
+    ctx.fillStyle = rand() > 0.5 ? 'rgba(255,255,255,0.028)' : 'rgba(0,0,0,0.045)';
+    ctx.fillRect(x, y, sz, sz);
+  }
+
+  // Concrete sidewalks with soft curb shadow & slab joint seams
+  ctx.fillStyle = '#9aa3af';
   ctx.fillRect(0, 0, 52, h);
   ctx.fillRect(w - 52, 0, 52, h);
 
-  ctx.fillStyle = '#a7b0bd';
-  ctx.fillRect(48, 0, 8, h);
-  ctx.fillRect(w - 56, 0, 8, h);
-
-  // Double amber center divider line
-  ctx.fillStyle = '#f59e0b';
-  ctx.fillRect(w / 2 - 7, 0, 4, h);
-  ctx.fillRect(w / 2 + 3, 0, 4, h);
-
-  // Crisp dashed white lane stripes
-  ctx.fillStyle = '#f1f5f9';
-  for (let y = 16; y < h; y += 96) {
-    ctx.fillRect(w * 0.28, y, 6, 46);
-    ctx.fillRect(w * 0.72 - 6, y, 6, 46);
+  // Sidewalk slab seam lines
+  ctx.fillStyle = 'rgba(30,41,59,0.18)';
+  for (let y = 0; y < h; y += 64) {
+    ctx.fillRect(0, y, 52, 2);
+    ctx.fillRect(w - 52, y, 52, 2);
   }
 
-  // Crosswalk bars
-  ctx.fillStyle = 'rgba(241, 245, 249, 0.7)';
-  for (let x = 76; x < w - 76; x += 28) {
-    ctx.fillRect(x, h - 38, 16, 26);
+  // Curb bevel & subtle gutter shadow onto asphalt
+  ctx.fillStyle = '#b4bcc8';
+  ctx.fillRect(48, 0, 6, h);
+  ctx.fillRect(w - 54, 0, 6, h);
+  ctx.fillStyle = 'rgba(10,14,22,0.28)';
+  ctx.fillRect(54, 0, 12, h);
+  ctx.fillRect(w - 66, 0, 12, h);
+
+  // Refined double amber center divider line
+  ctx.fillStyle = '#d99526';
+  ctx.fillRect(w / 2 - 5.5, 0, 3.5, h);
+  ctx.fillRect(w / 2 + 2, 0, 3.5, h);
+
+  // Crisp subtle dashed lane stripes
+  ctx.fillStyle = 'rgba(226, 232, 240, 0.78)';
+  for (let y = 24; y < h; y += 128) {
+    ctx.fillRect(w * 0.28 - 2.5, y, 5, 52);
+    ctx.fillRect(w * 0.72 - 2.5, y, 5, 52);
+  }
+
+  // Restrained crosswalk bars
+  ctx.fillStyle = 'rgba(226, 232, 240, 0.42)';
+  for (let x = 82; x < w - 82; x += 32) {
+    ctx.fillRect(x, h - 34, 15, 22);
   }
 
   const tex = new THREE.CanvasTexture(canvas);
@@ -346,50 +399,35 @@ function createBillboardTexture(variant: number, maxAniso: number): THREE.Canvas
   const ctx = canvas.getContext('2d')!;
 
   const themes = [
-    { bg: '#0f172a', accent: '#f59e0b', sub: '#f8fafc', label: 'METRO' },
-    { bg: '#be123c', accent: '#fde047', sub: '#fff1f2', label: 'APEX' },
-    { bg: '#0369a1', accent: '#38bdf8', sub: '#f0f9ff', label: 'SKYLINE' },
-    { bg: '#065f46', accent: '#34d399', sub: '#ecfdf5', label: 'PULSE' },
+    { bg: '#161e2b', accent: '#d99a2e', sub: '#eef2f6', label: 'METRO' },
+    { bg: '#3f1d28', accent: '#d4a359', sub: '#f5efe6', label: 'APEX' },
+    { bg: '#143347', accent: '#56a8d4', sub: '#eef6fa', label: 'SKYLINE' },
+    { bg: '#173832', accent: '#4ea88e', sub: '#ebf5f2', label: 'PULSE' },
   ];
   const t = themes[variant % themes.length];
 
   ctx.fillStyle = t.bg;
   ctx.fillRect(0, 0, w, h);
 
-  // Diagonal kinetic stripe motif
+  // Subtle architectural band accent
   ctx.fillStyle = t.accent;
-  ctx.beginPath();
-  ctx.moveTo(w * 0.62, 0);
-  ctx.lineTo(w * 0.85, 0);
-  ctx.lineTo(w * 0.68, h);
-  ctx.lineTo(w * 0.45, h);
-  ctx.closePath();
-  ctx.fill();
-
-  ctx.fillStyle = t.sub;
-  ctx.globalAlpha = 0.2;
-  ctx.beginPath();
-  ctx.moveTo(w * 0.86, 0);
-  ctx.lineTo(w, 0);
-  ctx.lineTo(w, h);
-  ctx.lineTo(w * 0.72, h);
-  ctx.closePath();
-  ctx.fill();
+  ctx.globalAlpha = 0.85;
+  ctx.fillRect(w - 18, 0, 18, h);
   ctx.globalAlpha = 1;
 
-  // Frame border
-  ctx.strokeStyle = t.sub;
-  ctx.lineWidth = 6;
-  ctx.strokeRect(4, 4, w - 8, h - 8);
+  // Inner metallic hairline border
+  ctx.strokeStyle = 'rgba(241, 245, 249, 0.55)';
+  ctx.lineWidth = 3;
+  ctx.strokeRect(8, 8, w - 16, h - 16);
 
-  // Bold geometric sign typography
+  // Clean understated geometric typography
   ctx.fillStyle = t.sub;
-  ctx.font = 'bold 38px sans-serif';
+  ctx.font = 'bold 34px sans-serif';
   ctx.textBaseline = 'middle';
-  ctx.fillText(t.label, 20, h * 0.48);
+  ctx.fillText(t.label, 24, h * 0.45);
 
   ctx.fillStyle = t.accent;
-  ctx.fillRect(20, h * 0.74, 88, 6);
+  ctx.fillRect(24, h * 0.72, 72, 4);
 
   const tex = new THREE.CanvasTexture(canvas);
   tex.colorSpace = THREE.SRGBColorSpace;
