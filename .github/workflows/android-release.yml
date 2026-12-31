@@ -40,6 +40,20 @@ jobs:
       - name: Sync Capacitor
         run: npx cap sync android
 
+      - name: Set minimum Android SDK
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          import re
+          path = Path("android/variables.gradle")
+          text = path.read_text()
+          updated, count = re.subn(r"(\\bminSdkVersion\\s*=\\s*)\\d+", r"\\g<1>24", text, count=1)
+          if count != 1:
+              raise SystemExit("Could not locate minSdkVersion in android/variables.gradle")
+          path.write_text(updated)
+          print("Set minSdkVersion to 24")
+          PY
+
       - name: Prepare Android signing
         env:
           ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
@@ -72,8 +86,8 @@ jobs:
           """
           if "signingConfigs {" not in text:
               text = text.replace("    buildTypes {", signing + "    buildTypes {", 1)
-          pattern = r"(buildTypes\s*\{\s*release\s*\{)"
-          text, count = re.subn(pattern, r"\1\n            signingConfig signingConfigs.release", text, count=1)
+          pattern = r"(buildTypes\\s*\\{\\s*release\\s*\\{)"
+          text, count = re.subn(pattern, r"\\1\\n            signingConfig signingConfigs.release", text, count=1)
           if count != 1:
               raise SystemExit("Could not locate release buildType in generated Gradle file")
           path.write_text(text)
