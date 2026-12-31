@@ -40,22 +40,40 @@ jobs:
       - name: Sync Capacitor
         run: npx cap sync android
 
-      - name: Set minimum Android SDK
+      - name: Set Android SDK and app version
         run: |
           python3 - <<'PY'
           from pathlib import Path
           import re
-          path = Path("android/variables.gradle")
-          text = path.read_text()
-          lines = text.splitlines()
-          matches = [i for i, line in enumerate(lines) if line.strip().startswith("minSdkVersion") and "=" in line]
-          if len(matches) != 1:
-              raise SystemExit("Could not uniquely locate minSdkVersion in android/variables.gradle")
-          index = matches[0]
-          indent = lines[index][:len(lines[index]) - len(lines[index].lstrip())]
-          lines[index] = indent + "minSdkVersion = 24"
-          path.write_text("\n".join(lines) + "\n")
-          print("Set minSdkVersion to 24")
+
+          variables = Path("android/variables.gradle")
+          lines = variables.read_text().splitlines()
+          for key, value in (("minSdkVersion", 24), ("targetSdkVersion", 36)):
+              matches = [
+                  i for i, line in enumerate(lines)
+                  if line.strip().startswith(key) and "=" in line
+              ]
+              if len(matches) != 1:
+                  raise SystemExit(
+                      f"Could not uniquely locate {key} in android/variables.gradle"
+                  )
+              index = matches[0]
+              indent = lines[index][:len(lines[index]) - len(lines[index].lstrip())]
+              lines[index] = f"{indent}{key} = {value}"
+          variables.write_text("\n".join(lines) + "\n")
+
+          app_gradle = Path("android/app/build.gradle")
+          text = app_gradle.read_text()
+          text, count = re.subn(
+              r"(?m)^(\s*versionCode\s*(?:=\s*)?)\d+(\s*)$",
+              r"\g<1>2\g<2>",
+              text,
+              count=1,
+          )
+          if count != 1:
+              raise SystemExit("Could not uniquely locate versionCode in android/app/build.gradle")
+          app_gradle.write_text(text)
+          print("Set minSdkVersion=24, targetSdkVersion=36, versionCode=2")
           PY
 
       - name: Prepare Android signing
