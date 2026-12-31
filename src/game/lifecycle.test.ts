@@ -129,10 +129,18 @@ test('disposeObjectResources disposes every non-shared resource once and skips s
   chunkGroup.add(createCoinMesh());
 
   const tracker = trackDisposals(chunkGroup);
-  assert.ok(tracker.nonSharedGeos.size > 0, 'Expected non-shared geometries to be tracked');
-  assert.ok(tracker.nonSharedMats.size > 0, 'Expected non-shared materials to be tracked');
-  assert.ok(tracker.sharedGeos.size > 0, 'Expected shared coin geometries to be tracked');
-  assert.ok(tracker.sharedMats.size > 0, 'Expected shared hazard/coin materials to be tracked');
+  assert.equal(
+    tracker.nonSharedGeos.size,
+    0,
+    'All anchor, obstacle, power-up, missile, and coin geometries should now be shared',
+  );
+  assert.equal(
+    tracker.nonSharedMats.size,
+    0,
+    'All anchor, obstacle, power-up, missile, and coin materials should now be shared',
+  );
+  assert.ok(tracker.sharedGeos.size > 0, 'Expected shared model geometries to be tracked');
+  assert.ok(tracker.sharedMats.size > 0, 'Expected shared hazard/model materials to be tracked');
 
   disposeObjectResources(chunkGroup);
 
@@ -142,12 +150,6 @@ test('disposeObjectResources disposes every non-shared resource once and skips s
   }
   for (const [mat, count] of tracker.sharedMats) {
     assert.equal(count, 0, `Shared material ${mat.type} must not be disposed`);
-  }
-  for (const [geo, count] of tracker.nonSharedGeos) {
-    assert.equal(count, 1, `Non-shared geometry ${geo.type} expected dispose count 1, got ${count}`);
-  }
-  for (const [mat, count] of tracker.nonSharedMats) {
-    assert.equal(count, 1, `Non-shared material ${mat.type} expected dispose count 1, got ${count}`);
   }
 
   origSharedDispose();
@@ -486,8 +488,36 @@ test('GameEngine lifecycle paths: chunks, missiles (hit & expiry), resets, and f
       sharedTrafficHousingGeo: makeSharedGeo(new THREE.BoxGeometry(0.7, 1.85, 0.52)),
       sharedTrafficLensGeo: makeSharedGeo(new THREE.CircleGeometry(0.22, 8)),
       sharedBeaconGeo: makeSharedGeo(new THREE.SphereGeometry(0.45, 6, 6)),
+      sharedUnitBoxGeo: makeSharedGeo(new THREE.BoxGeometry(1, 1, 1)),
+      sharedUnitCyl10Geo: makeSharedGeo(new THREE.CylinderGeometry(1, 1, 1, 10)),
+      sharedUnitCyl6Geo: makeSharedGeo(new THREE.CylinderGeometry(0.12, 0.55, 18, 6)),
+      sharedUnitCone10Geo: makeSharedGeo(new THREE.ConeGeometry(2.15, 1.6, 10)),
+      sharedMarkerOuterGeo: makeSharedGeo(new THREE.RingGeometry(1.75, 2.08, 24)),
+      sharedMarkerInnerGeo: makeSharedGeo(new THREE.RingGeometry(0.5, 0.72, 20)),
+      sharedMarkerOuterMat: countDispose(
+        markShared(new THREE.MeshBasicMaterial({ color: 0xef4444 })),
+        sharedCounts,
+      ),
+      sharedMarkerInnerMat: countDispose(
+        markShared(new THREE.MeshBasicMaterial({ color: 0xfca5a5 })),
+        sharedCounts,
+      ),
+      billboardMaterials: textures.billboards.map((t) =>
+        countDispose(markShared(new THREE.MeshStandardMaterial({ map: t })), sharedCounts),
+      ),
       chunks: new Map(),
       missiles: [],
+      missilePool: [],
+      physicsAccum: 0,
+      prevTickPos: new THREE.Vector3(0, 16, 0),
+      renderPos: new THREE.Vector3(0, 16, 0),
+      prevTickRoll: 0,
+      prevTickPitch: 0,
+      renderRoll: 0,
+      renderPitch: 0,
+      renderTime: 0,
+      airAnimPhase: 0,
+      windAmtSmoothed: 0,
       nextMissileId: 1,
       missileSpawnTimer: 99,
       rng: new SeededRng(1234),
@@ -544,15 +574,15 @@ test('GameEngine lifecycle paths: chunks, missiles (hit & expiry), resets, and f
       engine.manageChunks();
       engine.chunks.forEach((cv) => registerNonSharedGroup(cv.group, chunkNonSharedGeos, chunkNonSharedMats));
     }
-    assert.ok(chunkNonSharedGeos.size > 0, 'Expected real chunk geometries to be created');
-    assert.ok(chunkNonSharedMats.size > 0, 'Expected real chunk materials to be created');
+    assert.equal(chunkNonSharedGeos.size, 0, 'Chunks should reuse shared geometries with zero per-chunk geo allocations');
+    assert.equal(chunkNonSharedMats.size, 0, 'Chunks should reuse shared materials with zero per-chunk mat allocations');
 
     // Shared resources and textures must remain 0 disposals while chunks are evicted
     for (const c of sharedCounts.values()) assert.equal(c, 0);
     for (const c of textureCounts.values()) assert.equal(c, 0);
     for (const c of coinCounts.values()) assert.equal(c, 0);
 
-    // 2. Real missile spawn, collision disposal, and expiry disposal
+    // 2. Real missile spawn, collision recycle, pool reuse, and expiry recycle
     engine.spawnMissile();
     const hitMissile = engine.missiles[0];
     registerNonSharedGroup(hitMissile.mesh, missileNonSharedGeos, missileNonSharedMats);
@@ -563,23 +593,21 @@ test('GameEngine lifecycle paths: chunks, missiles (hit & expiry), resets, and f
     const diff = computeDifficulty(0);
     engine.updateMissiles(0.016, diff);
     assert.equal(engine.missiles.length, 0, 'Collided missile must be removed');
+    assert.equal((engine.missilePool as unknown[]).length, 1, 'Collided missile should be returned to pool');
 
     engine.spawnMissile();
     const expMissile = engine.missiles[0];
-    registerNonSharedGroup(expMissile.mesh, missileNonSharedGeos, missileNonSharedMats);
-    registerNonSharedGroup(expMissile.markerMesh, missileNonSharedGeos, missileNonSharedMats);
+    assert.equal(expMissile, hitMissile, 'Subsequent spawn should reuse pooled missile instance');
     expMissile.life = 0.001;
     engine.updateMissiles(0.016, diff);
     assert.equal(engine.missiles.length, 0, 'Expired missile must be removed');
-
-    for (const c of missileNonSharedGeos.values()) assert.equal(c, 1);
-    for (const c of missileNonSharedMats.values()) assert.equal(c, 1);
+    assert.equal((engine.missilePool as unknown[]).length, 1, 'Expired missile should return to pool');
+    assert.equal(missileNonSharedGeos.size, 0, 'Missile geometries should be shared');
+    assert.equal(missileNonSharedMats.size, 0, 'Missile materials should be shared');
 
     // 3. Repeated world resets / game restarts via real resetWorld()
     for (let r = 0; r < 3; r++) {
       engine.spawnMissile();
-      registerNonSharedGroup(engine.missiles[0].mesh, missileNonSharedGeos, missileNonSharedMats);
-      registerNonSharedGroup(engine.missiles[0].markerMesh, missileNonSharedGeos, missileNonSharedMats);
       engine.resetWorld(r === 0);
       engine.chunks.forEach((cv) => registerNonSharedGroup(cv.group, chunkNonSharedGeos, chunkNonSharedMats));
       assert.equal(engine.missiles.length, 0, 'resetWorld must clear active missiles');
@@ -594,13 +622,14 @@ test('GameEngine lifecycle paths: chunks, missiles (hit & expiry), resets, and f
 
     assert.equal(engine.chunks.size, 0);
     assert.equal(engine.missiles.length, 0);
+    assert.equal((engine.missilePool as unknown[]).length, 0);
     assert.equal(engine.currentLockedAnchor, null);
     assert.equal((engine.cloudItems as unknown[]).length, 0);
     assert.equal((engine.windStreaks as unknown[]).length, 0);
     assert.equal(scene.environment, null);
     assert.equal(engine.envRT, null);
 
-    // Every non-shared chunk/missile resource disposed exactly once
+    // Every non-shared chunk/missile resource (if any) disposed exactly once
     for (const c of chunkNonSharedGeos.values()) assert.equal(c, 1);
     for (const c of chunkNonSharedMats.values()) assert.equal(c, 1);
     for (const c of missileNonSharedGeos.values()) assert.equal(c, 1);
@@ -634,3 +663,88 @@ test('GameEngine lifecycle paths: chunks, missiles (hit & expiry), resets, and f
     (globalThis as { cancelAnimationFrame?: unknown }).cancelAnimationFrame = prevCancelRaf;
   }
 });
+
+test('updateSimulation interpolates renderPos smoothly at 220 km/h across 120 Hz and jittery frames', () => {
+  const fixedDt = 1 / 60;
+  const speedMs = 220 / 3.6; // ~61.11 m/s
+  const prevTickPos = new THREE.Vector3(0, 18, 0);
+  const renderPos = new THREE.Vector3(0, 18, 0);
+  let updateParticlesCalls = 0;
+  let lastParticleDt = 0;
+
+  const stub = Object.create(GameEngine.prototype) as Record<string, unknown>;
+  Object.assign(stub, {
+    FIXED_DT: fixedDt,
+    MAX_FRAME_DT: 0.1,
+    physicsAccum: 0,
+    prevTickPos,
+    renderPos,
+    prevTickRoll: 0,
+    prevTickPitch: 0,
+    renderRoll: 0,
+    renderPitch: 0,
+    renderTime: 0,
+    gameState: 'playing',
+    hitstopTimer: 0,
+    activePowerUps: new Map(),
+    player: {
+      pos: { x: 0, y: 18, z: 0 },
+      vel: { x: 0, y: 0, z: -speedMs },
+      rollAngle: 0,
+      pitchAngle: 0,
+      forwardSpeed: speedMs,
+    },
+    stepSimulationTick(dt: number) {
+      const p = stub.player as { pos: { z: number }; rollAngle: number; pitchAngle: number };
+      p.pos.z -= speedMs * dt;
+      p.rollAngle += 0.02;
+      p.pitchAngle += 0.01;
+    },
+    animateWorldProps() {},
+    updateParticles(dt: number) {
+      updateParticlesCalls += 1;
+      lastParticleDt = dt;
+    },
+    syncHeroVisuals() {},
+    updateCamera() {},
+  });
+
+  // Prime past initial startup tick (common for fixed-timestep interpolation)
+  (stub.updateSimulation as (dt: number) => void)(fixedDt);
+
+  // Jittery frames simulating variable mobile refresh (e.g. 90-120 Hz + micro-stutters)
+  const frameDts = [0.008, 0.009, 0.008, 0.014, 0.019, 0.015, 0.018, 0.007, 0.009];
+  let prevZ = (stub.renderPos as THREE.Vector3).z;
+  let prevRoll = stub.renderRoll as number;
+  let prevRenderTime = stub.renderTime as number;
+
+  for (const dt of frameDts) {
+    updateParticlesCalls = 0;
+    (stub.updateSimulation as (d: number) => void)(dt);
+
+    const z = (stub.renderPos as THREE.Vector3).z;
+    const stepZ = prevZ - z;
+    const expectedZ = speedMs * dt;
+
+    // Must advance smoothly every single display frame — no freeze (0) and no double-jump (2x)
+    assert.ok(
+      Math.abs(stepZ - expectedZ) < 0.02,
+      `Expected frame Z delta ~${expectedZ.toFixed(4)}m for dt=${dt}, got ${stepZ.toFixed(4)}m`,
+    );
+    assert.ok(
+      (stub.renderRoll as number) > prevRoll,
+      `Expected renderRoll to advance continuously on dt=${dt}`,
+    );
+    assert.ok(
+      Math.abs((stub.renderTime as number) - (prevRenderTime + dt)) < 1e-9,
+      'renderTime must advance by exact frameDt',
+    );
+    assert.equal(updateParticlesCalls, 1, 'updateParticles must run exactly once per display frame');
+    assert.ok(Math.abs(lastParticleDt - dt) < 1e-9, 'updateParticles must receive frameDt');
+
+    prevZ = z;
+    prevRoll = stub.renderRoll as number;
+    prevRenderTime = stub.renderTime as number;
+  }
+});
+

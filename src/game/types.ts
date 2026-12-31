@@ -6,8 +6,6 @@ export type TimeOfDayMode = 'auto' | 'day' | 'evening' | 'night';
 
 export type PerspectiveMode = 'third-person' | 'first-person';
 
-export type ControlMode = 'swipe' | 'tilt';
-
 export type PowerUpType =
   | 'magnet'
   | 'speed'
@@ -120,7 +118,6 @@ export interface ChunkData {
 export interface GameSettings {
   perspective: PerspectiveMode;
   mode: GameMode;
-  controlMode: ControlMode;
   timeOfDay: TimeOfDayMode;
   muted: boolean;
   musicVolume: number;
@@ -224,7 +221,6 @@ export const POWERUP_META: Record<
 export const DEFAULT_SETTINGS: GameSettings = {
   perspective: 'third-person',
   mode: 'classic',
-  controlMode: 'swipe',
   timeOfDay: 'auto',
   muted: false,
   musicVolume: 0.35,

@@ -1,15 +1,15 @@
 import { GameSettings } from './types';
 
+export const BG_MUSIC_URL = '/assets/aistudio/the_mountain-80s-electronic-646811_8c4c9b3c.mp3';
+
 export class SoundEngine {
   private ctx: AudioContext | null = null;
   private masterGain: GainNode | null = null;
   private sfxGain: GainNode | null = null;
-  private musicGain: GainNode | null = null;
   private windGain: GainNode | null = null;
   private windFilter: BiquadFilterNode | null = null;
   private noiseBuffer: AudioBuffer | null = null;
-  private musicTimer: number | null = null;
-  private beatStep = 0;
+  private musicEl: HTMLAudioElement | null = null;
   private muted = false;
   private sfxVol = 0.75;
   private musicVol = 0.35;
@@ -17,6 +17,10 @@ export class SoundEngine {
   private unlocked = false;
 
   public unlock(): void {
+    this.ensureMusicElement();
+    if (this.musicPlaying && this.musicEl && this.musicEl.paused) {
+      this.tryPlayMusic();
+    }
     if (this.unlocked) {
       if (this.ctx && this.ctx.state === 'suspended') {
         void this.ctx.resume();
@@ -34,10 +38,6 @@ export class SoundEngine {
       this.sfxGain = this.ctx.createGain();
       this.sfxGain.gain.value = this.sfxVol;
       this.sfxGain.connect(this.masterGain);
-
-      this.musicGain = this.ctx.createGain();
-      this.musicGain.gain.value = this.musicVol;
-      this.musicGain.connect(this.masterGain);
 
       // Shared soft white-noise buffer for organic silk/air foley
       const sampleRate = this.ctx.sampleRate;
@@ -64,8 +64,48 @@ export class SoundEngine {
     if (this.sfxGain && this.ctx) {
       this.sfxGain.gain.setTargetAtTime(this.sfxVol, this.ctx.currentTime, 0.04);
     }
-    if (this.musicGain && this.ctx) {
-      this.musicGain.gain.setTargetAtTime(this.musicVol, this.ctx.currentTime, 0.04);
+    this.syncMusicVolume();
+  }
+
+  private getEffectiveMusicVolume(): number {
+    if (this.muted) return 0;
+    const raw = Number.isFinite(this.musicVol) ? this.musicVol : 0;
+    return Math.max(0, Math.min(1, raw));
+  }
+
+  private ensureMusicElement(): HTMLAudioElement | null {
+    if (this.musicEl) return this.musicEl;
+    if (typeof Audio === 'undefined') return null;
+    try {
+      const el = new Audio(BG_MUSIC_URL);
+      el.loop = true;
+      el.preload = 'auto';
+      this.musicEl = el;
+      this.syncMusicVolume();
+      return el;
+    } catch {
+      return null;
+    }
+  }
+
+  private syncMusicVolume(): void {
+    if (!this.musicEl) return;
+    const effective = this.getEffectiveMusicVolume();
+    this.musicEl.volume = effective;
+    this.musicEl.muted = this.muted || effective <= 0;
+  }
+
+  private tryPlayMusic(): void {
+    if (!this.musicEl || !this.musicPlaying) return;
+    try {
+      const playPromise = this.musicEl.play();
+      if (playPromise && typeof playPromise.catch === 'function') {
+        playPromise.catch(() => {
+          // Ignore autoplay restrictions until next user gesture
+        });
+      }
+    } catch {
+      // Ignore playback errors in restricted environments
     }
   }
 
@@ -119,78 +159,33 @@ export class SoundEngine {
     this.windFilter.Q.setTargetAtTime(targetQ, t, 0.1);
   }
 
-  public startMusic(): void {
-    if (this.musicPlaying) return;
+  public startMusic(restart = false): void {
+    const el = this.ensureMusicElement();
     this.musicPlaying = true;
-    this.beatStep = 0;
-    const tick = () => {
-      if (!this.musicPlaying) return;
-      this.playMusicStep(this.beatStep++);
-      this.musicTimer = window.setTimeout(tick, 185); // ~162 BPM eighth-note drive
-    };
-    tick();
+    if (!el) return;
+    this.syncMusicVolume();
+    if (restart) {
+      try {
+        el.currentTime = 0;
+      } catch {
+        // Ignore seek errors before media metadata loads
+      }
+    }
+    if (el.paused || restart) {
+      this.tryPlayMusic();
+    }
   }
 
-  public stopMusic(): void {
+  public stopMusic(reset = false): void {
     this.musicPlaying = false;
-    if (this.musicTimer !== null) {
-      window.clearTimeout(this.musicTimer);
-      this.musicTimer = null;
-    }
-  }
-
-  private playMusicStep(step: number): void {
-    if (!this.ctx || !this.musicGain || this.muted || this.ctx.state !== 'running') return;
-    const t = this.ctx.currentTime;
-    const bar = step % 16;
-
-    // Punchy subtle kick on 0, 4, 8, 12
-    if (bar % 4 === 0) {
-      const osc = this.ctx.createOscillator();
-      const g = this.ctx.createGain();
-      osc.type = 'sine';
-      osc.frequency.setValueAtTime(125, t);
-      osc.frequency.exponentialRampToValueAtTime(38, t + 0.11);
-      g.gain.setValueAtTime(0.28, t);
-      g.gain.exponentialRampToValueAtTime(0.001, t + 0.14);
-      osc.connect(g);
-      g.connect(this.musicGain);
-      osc.start(t);
-      osc.stop(t + 0.15);
-    }
-
-    // Crisp hi-hat tick on off-beats
-    if (bar % 2 === 1) {
-      const osc = this.ctx.createOscillator();
-      const g = this.ctx.createGain();
-      osc.type = 'triangle';
-      osc.frequency.setValueAtTime(6200, t);
-      g.gain.setValueAtTime(0.025, t);
-      g.gain.exponentialRampToValueAtTime(0.001, t + 0.03);
-      osc.connect(g);
-      g.connect(this.musicGain);
-      osc.start(t);
-      osc.stop(t + 0.035);
-    }
-
-    // Bright driving bassline pattern
-    const bassNotes = [110, 110, 130.81, 110, 146.83, 146.83, 130.81, 98];
-    if (bar % 2 === 0) {
-      const freq = bassNotes[(bar / 2) % bassNotes.length];
-      const osc = this.ctx.createOscillator();
-      const filter = this.ctx.createBiquadFilter();
-      const g = this.ctx.createGain();
-      osc.type = 'sawtooth';
-      osc.frequency.setValueAtTime(freq, t);
-      filter.type = 'lowpass';
-      filter.frequency.setValueAtTime(420, t);
-      g.gain.setValueAtTime(0.075, t);
-      g.gain.exponentialRampToValueAtTime(0.001, t + 0.17);
-      osc.connect(filter);
-      filter.connect(g);
-      g.connect(this.musicGain);
-      osc.start(t);
-      osc.stop(t + 0.18);
+    if (!this.musicEl) return;
+    this.musicEl.pause();
+    if (reset) {
+      try {
+        this.musicEl.currentTime = 0;
+      } catch {
+        // Ignore seek errors before media metadata loads
+      }
     }
   }
 
@@ -409,7 +404,14 @@ export class SoundEngine {
   }
 
   public dispose(): void {
-    this.stopMusic();
+    this.stopMusic(true);
+    if (this.musicEl) {
+      this.musicEl.removeAttribute('src');
+      if (typeof this.musicEl.load === 'function') {
+        this.musicEl.load();
+      }
+      this.musicEl = null;
+    }
     if (this.ctx) {
       void this.ctx.close();
       this.ctx = null;

@@ -5,6 +5,8 @@ import {
   calculateRunScore,
   checkObstacleProximity,
   checkObstacleSwept,
+  checkSphereSwept,
+  computeAdaptiveSubsteps,
   computeDayNightState,
   computeDifficulty,
   findBestAnchor,
@@ -83,10 +85,10 @@ test('getCoinProximityParams expands on swing and multiplies with magnet', () =>
   assert.ok(magnet.pullRadius > swing.pullRadius * 3, 'Magnet should dramatically increase pull range');
 });
 
-test('releaseWeb rewards sweet-spot upswing with forward and upward boost', () => {
+test('releaseWeb flags sweet-spot upswing while strictly preserving instantaneous velocity', () => {
   const player = makePlayer({
     pos: { x: 0, y: 16, z: -10 },
-    vel: { x: 0, y: 6, z: -28 },
+    vel: { x: 3.5, y: 6.2, z: -28.4 },
     isSwinging: true,
     anchorId: 3,
     anchorPos: { x: 0, y: 30, z: -18 },
@@ -94,15 +96,13 @@ test('releaseWeb rewards sweet-spot upswing with forward and upward boost', () =
     swingTime: 0.55,
   });
 
-  const beforeVz = player.vel.z;
-  const beforeVy = player.vel.y;
+  const beforeVel = { ...player.vel };
   const res = releaseWeb(player, false);
 
   assert.equal(res.released, true);
   assert.equal(res.sweetSpot, true);
   assert.equal(player.isSwinging, false);
-  assert.ok(player.vel.z < beforeVz - 3, 'Sweet spot should increase forward speed');
-  assert.ok(player.vel.y > beforeVy, 'Sweet spot should grant upward lift');
+  assert.deepEqual(player.vel, beforeVel, 'Release must strictly preserve (vx, vy, vz) with no velocity spike or pop');
 });
 
 test('findBestAnchor selects forward elevated anchor and respects steering bias', () => {
@@ -881,4 +881,207 @@ test('checkObstacleSwept handles all portal aperture boundaries, diagonals, outs
     'hit',
     'High-speed diagonal X+Y crossing hitting the upper wall frame must register hit',
   );
+});
+
+test('pendulum swing accelerates downward and naturally loses speed on the upward arc within rope length', () => {
+  const anchor: AnchorData = { id: 4001, pos: { x: 0, y: 34, z: -18 }, kind: 'pole', side: 0 };
+  const player = makePlayer({
+    pos: { x: 0, y: 26, z: 0 },
+    vel: { x: 0, y: -2, z: -18 },
+  });
+  attachWeb(player, anchor, false);
+
+  let minY = player.pos.y;
+  let maxAscentSpeed = 0;
+  let speedNearNadir = 0;
+  let upwardSamples = 0;
+  let prevUpwardSpeed = Infinity;
+  let upwardDeaccelerated = 0;
+
+  for (let i = 0; i < 140; i++) {
+    stepPlayerPhysics(player, { steerX: 0, steerY: 0 }, 1 / 60, 26);
+    if (!player.isSwinging) break;
+    const dist = vecDist(player.pos, anchor.pos);
+    assert.ok(
+      dist <= player.ropeLength + 0.08,
+      `Rope stretched beyond length during swing: dist=${dist} > ropeLength=${player.ropeLength}`,
+    );
+    const speed = Math.hypot(player.vel.x, player.vel.y, player.vel.z);
+    if (player.pos.y < minY) {
+      minY = player.pos.y;
+      speedNearNadir = speed;
+    }
+    if (player.vel.y > 3.0) {
+      upwardSamples++;
+      if (speed > maxAscentSpeed) maxAscentSpeed = speed;
+      if (speed < prevUpwardSpeed) upwardDeaccelerated++;
+      prevUpwardSpeed = speed;
+    }
+  }
+
+  assert.ok(upwardSamples >= 10, `Expected sustained upward swing arc, got ${upwardSamples} samples`);
+  assert.ok(
+    upwardDeaccelerated >= Math.floor(upwardSamples * 0.7),
+    `Upward arc should naturally lose speed under gravity (${upwardDeaccelerated}/${upwardSamples} ticks decelerated)`,
+  );
+  assert.ok(
+    maxAscentSpeed <= speedNearNadir + 0.5,
+    `Ascending on web must not artificially accelerate above nadir speed (nadir=${speedNearNadir.toFixed(2)}, maxAscent=${maxAscentSpeed.toFixed(2)})`,
+  );
+});
+
+test('web release preserves exact velocity across descending, nadir, and ascending phases and reattaches smoothly', () => {
+  const cases = [
+    { label: 'descending', pos: { x: 2, y: 20, z: -8 }, vel: { x: 2.5, y: -9.5, z: -27 } },
+    { label: 'nadir', pos: { x: -1, y: 12, z: -18 }, vel: { x: -1.8, y: 0.2, z: -34 } },
+    { label: 'ascending', pos: { x: 1, y: 19, z: -26 }, vel: { x: 3.1, y: 11.4, z: -29 } },
+  ];
+
+  for (const c of cases) {
+    const p = makePlayer({
+      pos: { ...c.pos },
+      vel: { ...c.vel },
+      isSwinging: true,
+      anchorId: 5001,
+      anchorPos: { x: 0, y: 34, z: -18 },
+      ropeLength: vecDist(c.pos, { x: 0, y: 34, z: -18 }),
+      swingTime: 0.6,
+    });
+    const beforeVel = { ...p.vel };
+    const rel = releaseWeb(p, false);
+    assert.equal(rel.released, true, `${c.label}: release should succeed`);
+    assert.deepEqual(p.vel, beforeVel, `${c.label}: velocity must be preserved verbatim on release`);
+
+    // Immediate reattach to a valid forward anchor preserves momentum with zero position jump
+    const nextAnchor: AnchorData = {
+      id: 5002,
+      pos: { x: 4, y: 34, z: c.pos.z - 28 },
+      kind: 'pole',
+      side: 0,
+    };
+    const posBefore = { ...p.pos };
+    attachWeb(p, nextAnchor, false);
+    assert.deepEqual(p.pos, posBefore, `${c.label}: reattach must not shift player position`);
+    assert.ok(p.ropeLength >= vecDist(posBefore, nextAnchor.pos) - 1e-6);
+    assert.ok(p.ropeLength <= WORLD.MAX_ROPE_LENGTH + 1e-6);
+  }
+});
+
+test('computeAdaptiveSubsteps scales smoothly with speed and caps safely', () => {
+  assert.equal(computeAdaptiveSubsteps(25, 1 / 60), 1); // ~0.42m step
+  assert.ok(computeAdaptiveSubsteps(75, 1 / 60) >= 2); // 270 km/h -> >1.15m per frame
+  assert.ok(computeAdaptiveSubsteps(95, 1 / 60) >= 2); // 342 km/h
+  assert.equal(computeAdaptiveSubsteps(500, 0.05, 1.15, 6), 6); // capped at maxSubsteps
+  assert.equal(computeAdaptiveSubsteps(0, 0.016), 1);
+  assert.equal(computeAdaptiveSubsteps(60, 0), 1);
+});
+
+test('high-speed obstacles at 180, 200, 250, and 320 km/h never tunnel under swept checks with adaptive substeps', () => {
+  const speedsKmh = [180, 200, 250, 320];
+  const r = WORLD.PLAYER_RADIUS;
+  const obstacles: ObstacleBox[] = [
+    {
+      id: 6001,
+      kind: 'wire',
+      center: { x: 0, y: 18, z: -60 },
+      halfExtents: { x: WORLD.PLAY_HALF_WIDTH, y: 0.45, z: 0.35 },
+    },
+    {
+      id: 6002,
+      kind: 'drone',
+      center: { x: 0, y: 18, z: -60 },
+      halfExtents: { x: 2.2, y: 1.15, z: 1.4 },
+    },
+    {
+      id: 6003,
+      kind: 'billboard',
+      center: { x: 0, y: 18, z: -60 },
+      halfExtents: { x: 6, y: 3, z: 0.9 },
+    },
+  ];
+
+  for (const kmh of speedsKmh) {
+    const mps = kmh / 3.6;
+    const frameDt = 1 / 30; // stressful 30 FPS mobile frame
+    const substeps = computeAdaptiveSubsteps(mps, frameDt, 1.15, 6);
+    const subDt = frameDt / substeps;
+
+    for (const obs of obstacles) {
+      let hit = false;
+      let z = -55;
+      for (let step = 0; step < 30 && !hit; step++) {
+        for (let s = 0; s < substeps; s++) {
+          const prev = { x: 0, y: 18, z };
+          z -= mps * subDt;
+          const curr = { x: 0, y: 18, z };
+          if (checkObstacleSwept(prev, curr, r, obs) === 'hit') {
+            hit = true;
+            break;
+          }
+        }
+      }
+      assert.equal(hit, true, `Must detect ${obs.kind} hit at ${kmh} km/h (30 FPS, substeps=${substeps})`);
+    }
+  }
+});
+
+test('checkSphereSwept catches high-speed homing missiles that tunnel past point checks', () => {
+  // At 250 km/h + missile lead (~91 m/s closing speed) over a 50ms hitch, missile travels 4.55m in one frame!
+  const prevPlayer = { x: 0, y: 18, z: -100 };
+  const currPlayer = { x: 0, y: 18, z: -103.5 };
+  const prevMissile = { x: 0, y: 18, z: -97 }; // behind player
+  const currMissile = { x: 0, y: 18, z: -106.5 }; // jumped straight past player
+
+  // Naive point check at end of frame misses (dist = 3.0 > 1.95)
+  const endDist = Math.hypot(
+    currMissile.x - currPlayer.x,
+    currMissile.y - currPlayer.y,
+    currMissile.z - currPlayer.z,
+  );
+  assert.ok(endDist > 1.95, 'Fixture should miss naive endpoint check');
+
+  assert.equal(
+    checkSphereSwept(prevPlayer, currPlayer, prevMissile, currMissile, 1.95),
+    true,
+    'Swept sphere check must catch head-on missile crossing between frames',
+  );
+
+  // Clean dodge laterally by 3.2m must not false-positive
+  assert.equal(
+    checkSphereSwept(
+      prevPlayer,
+      currPlayer,
+      { x: 3.2, y: 18, z: -97 },
+      { x: 3.2, y: 18, z: -106.5 },
+      1.95,
+    ),
+    false,
+    'Lateral missile dodge outside combined radius must stay safe',
+  );
+});
+
+test('adaptive substepping produces consistent high-speed motion across 60 FPS and 20 FPS frames', () => {
+  const speed = 72; // ~259 km/h
+  const sim = (frameDt: number, totalTime: number) => {
+    const p = makePlayer({
+      pos: { x: 0, y: 20, z: 0 },
+      vel: { x: 0, y: -3, z: -speed },
+      forwardSpeed: speed,
+    });
+    const frames = Math.round(totalTime / frameDt);
+    for (let f = 0; f < frames; f++) {
+      const n = computeAdaptiveSubsteps(speed, frameDt, 1.15, 6);
+      const subDt = frameDt / n;
+      for (let s = 0; s < n; s++) {
+        stepPlayerPhysics(p, { steerX: 0, steerY: 0 }, subDt, speed);
+      }
+    }
+    return p;
+  };
+
+  const p60 = sim(1 / 60, 0.5);
+  const p20 = sim(0.05, 0.5);
+
+  assert.ok(Math.abs(p60.pos.z - p20.pos.z) < 0.25, `Z diverged: 60fps=${p60.pos.z.toFixed(2)}, 20fps=${p20.pos.z.toFixed(2)}`);
+  assert.ok(Math.abs(p60.pos.y - p20.pos.y) < 0.25, `Y diverged: 60fps=${p60.pos.y.toFixed(2)}, 20fps=${p20.pos.y.toFixed(2)}`);
 });

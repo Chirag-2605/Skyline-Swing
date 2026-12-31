@@ -47,6 +47,53 @@ export function vecDist(a: Vec3, b: Vec3): number {
   return Math.sqrt(dx * dx + dy * dy + dz * dz);
 }
 
+/**
+ * Computes how many physics substeps to run for a given speed and timestep
+ * so displacement per substep stays small even past 250-350+ km/h without
+ * spiraling on slow frames.
+ */
+export function computeAdaptiveSubsteps(
+  speedMetersPerSec: number,
+  dt: number,
+  maxStepMeters = 1.15,
+  maxSubsteps = 6,
+): number {
+  if (dt <= 0 || speedMetersPerSec <= 0) return 1;
+  const dist = speedMetersPerSec * dt;
+  if (dist <= maxStepMeters) return 1;
+  return Math.min(maxSubsteps, Math.ceil(dist / maxStepMeters));
+}
+
+/**
+ * Zero-allocation exact swept sphere-vs-sphere test between two moving points
+ * (e.g. player and homing missile) over t in [0, 1].
+ */
+export function checkSphereSwept(
+  prevA: Vec3,
+  currA: Vec3,
+  prevB: Vec3,
+  currB: Vec3,
+  combinedRadius: number,
+): boolean {
+  const p0x = prevA.x - prevB.x;
+  const p0y = prevA.y - prevB.y;
+  const p0z = prevA.z - prevB.z;
+
+  const dx = (currA.x - currB.x) - p0x;
+  const dy = (currA.y - currB.y) - p0y;
+  const dz = (currA.z - currB.z) - p0z;
+
+  const lenSq = dx * dx + dy * dy + dz * dz;
+  let t = 0;
+  if (lenSq > 1e-10) {
+    t = clamp(-(p0x * dx + p0y * dy + p0z * dz) / lenSq, 0, 1);
+  }
+  const qx = p0x + dx * t;
+  const qy = p0y + dy * t;
+  const qz = p0z + dz * t;
+  return qx * qx + qy * qy + qz * qz <= combinedRadius * combinedRadius;
+}
+
 export function computeDifficulty(distanceMeters: number, chill = false): DifficultyParams {
   const d = Math.max(0, distanceMeters);
   if (chill) {
@@ -205,13 +252,13 @@ export function attachWeb(
     return;
   }
 
-  // Very gentle initial nudge; primary web-zip pull ramps smoothly inside stepPlayerPhysics over 0..0.22s
+  // Very gentle initial nudge; primary web-zip pull ramps smoothly inside stepPlayerPhysics
   const tapScale = state.zipCooldown > 0 ? 0.15 : 1.0;
   const zipBonus = superSwingActive ? 1.3 : 1.0;
   const softNudge = 1.6 * zipBonus * tapScale;
-  state.vel.x += -nx * softNudge * 0.45;
+  state.vel.x += -nx * softNudge * 0.55;
   state.vel.y += Math.max(-ny * softNudge * 0.4, 0.35 * zipBonus * tapScale);
-  state.vel.z -= 0.45 * zipBonus * tapScale;
+  state.vel.z -= 0.18 * zipBonus * tapScale;
   state.zipCooldown = 0.62;
 }
 
@@ -219,6 +266,7 @@ export function releaseWeb(
   state: PlayerPhysicsState,
   superSwingActive = false,
 ): ReleaseResult {
+  void superSwingActive;
   if (!state.isSwinging) {
     return { released: false, sweetSpot: false, boostSpeed: 0 };
   }
@@ -229,35 +277,15 @@ export function releaseWeb(
   state.anchorPos = null;
   state.coyoteTime = 0.11;
 
+  // Strictly preserve instantaneous world-space velocity (vx, vy, vz) on release
+  // so transitioning to free flight follows the exact pendulum tangent arc with no snap or pop.
   const speed = vecLength(state.vel);
-  const powerMult = superSwingActive ? 1.45 : 1.0;
-
-  // Quick tap-release without actually swinging grants NO speed or lift boost
-  if (heldTime < 0.22) {
-    state.vel.z *= 0.96;
-    return { released: true, sweetSpot: false, boostSpeed: vecLength(state.vel) };
-  }
-
-  // Sweet spot: releasing on the forward upswing after holding a genuine pendulum arc
   const sweetSpot =
     heldTime >= 0.34 &&
-    state.vel.y > -2.5 &&
+    state.vel.y > 0.5 &&
     state.vel.z < -18;
 
-  if (sweetSpot) {
-    const forwardBoost = 4.8 * powerMult;
-    const upBoost = clamp(state.vel.y * 0.25 + 6.0 * powerMult, 4.2, 12.8);
-    state.vel.z -= forwardBoost;
-    state.vel.y = Math.max(state.vel.y, 4.0) + upBoost * 0.56;
-    return {
-      released: true,
-      sweetSpot: true,
-      boostSpeed: speed + forwardBoost,
-    };
-  }
-
-  // Normal held swing preserves momentum without free extra tap boost
-  return { released: true, sweetSpot: false, boostSpeed: speed };
+  return { released: true, sweetSpot, boostSpeed: speed };
 }
 
 export function stepPlayerPhysics(
@@ -333,15 +361,22 @@ export function stepPlayerPhysics(
     state.vel.y += input.steerY * 14.0 * safeDt;
   }
 
-  // Maintain endless forward momentum smoothly along -Z (no instant snap upward from a stall)
+  // Smoothly fade artificial forward/reel/pump forces to 0 as the player climbs past the nadir
+  // so the downward swing stays punchy while the upward arc follows pure pendulum momentum.
+  const climbFade = state.isSwinging ? 1 - smoothstep(0.0, 4.5, state.vel.y) : 1.0;
+
+  // Maintain endless forward momentum smoothly along -Z (fades out while ascending on a web)
   const currentFwd = -state.vel.z;
-  const fwdAccelRate = state.isSwinging ? 1.9 : 1.15;
+  const fwdAccelRate = state.isSwinging ? 1.9 * climbFade : 1.15;
   let nextFwd = currentFwd;
   if (currentFwd < desiredFwd) {
-    nextFwd += (desiredFwd - currentFwd) * Math.min(1, safeDt * fwdAccelRate * 2.2);
+    if (fwdAccelRate > 0) {
+      nextFwd += (desiredFwd - currentFwd) * Math.min(1, safeDt * fwdAccelRate * 2.2);
+    }
   } else {
-    // Gradually bleed excess boost speed back toward cruise speed
-    nextFwd += (desiredFwd - currentFwd) * Math.min(1, safeDt * 0.55);
+    // Gradually bleed excess boost speed back toward cruise speed (also tapered on upward arc)
+    const bleedRate = state.isSwinging ? 0.55 * climbFade : 0.55;
+    nextFwd += (desiredFwd - currentFwd) * Math.min(1, safeDt * bleedRate);
   }
   state.vel.z = -Math.max(0, nextFwd);
 
@@ -357,7 +392,7 @@ export function stepPlayerPhysics(
       );
     }
 
-    // Continuous active web-reel pull toward the anchor right after attachment so it pulls the player inward
+    // Continuous active web-reel pull only during the initial downward catch phase
     const toAx = state.anchorPos.x - state.pos.x;
     const toAy = state.anchorPos.y - state.pos.y;
     const toAz = state.anchorPos.z - state.pos.z;
@@ -366,29 +401,34 @@ export function stepPlayerPhysics(
     const dirY = toAy / distToAnchor;
     const dirZ = toAz / distToAnchor;
 
-    // Smooth ease-in -> ease-out web-reel pull so catching an anchor feels fluid with zero abrupt snap
-    if (state.swingTime < 0.78 && distToAnchor > WORLD.MIN_ROPE_LENGTH) {
-      const rampIn = smoothstep(0.0, 0.18, state.swingTime);
-      const pullFade = 1 - smoothstep(0.22, 0.78, state.swingTime);
-      const envelope = rampIn * (0.35 + 0.65 * pullFade);
-      const reelRate = (6.5 + 10.5 * envelope) * superMult;
+    // Smooth ease-in -> ease-out catch pull that yields cleanly once ascending
+    if (state.swingTime < 0.62 && climbFade > 0.01 && distToAnchor > WORLD.MIN_ROPE_LENGTH) {
+      const rampIn = smoothstep(0.0, 0.14, state.swingTime);
+      const pullFade = 1 - smoothstep(0.18, 0.62, state.swingTime);
+      const envelope = rampIn * pullFade * climbFade;
+      const reelRate = (6.0 + 10.5 * envelope) * superMult * climbFade;
       state.ropeLength = Math.max(
         WORLD.MIN_ROPE_LENGTH,
         state.ropeLength - reelRate * safeDt,
       );
-      const pullAccel = (8.0 + 18.0 * envelope) * superMult;
-      state.vel.x += dirX * pullAccel * 0.68 * safeDt;
-      state.vel.y += Math.max(dirY * pullAccel, 0) * 0.85 * safeDt;
+      const pullAccel = (9.5 + 18.0 * envelope) * superMult;
+      state.vel.x += dirX * pullAccel * 0.72 * safeDt * climbFade;
+      state.vel.y += Math.max(dirY * pullAccel, 0) * 0.65 * safeDt * climbFade;
       if (dirZ < 0) {
-        state.vel.z += dirZ * pullAccel * 0.26 * safeDt;
+        state.vel.z += dirZ * pullAccel * 0.22 * safeDt * climbFade;
       }
     }
 
-    // Subtle pendulum pump forward while below anchor
+    // Subtle pendulum pump forward while descending/sweeping through the bottom of the arc
     const dyFromAnchor = state.pos.y - state.anchorPos.y;
-    if (dyFromAnchor < -2) {
-      // Converts downward dip naturally into forward surge
-      state.vel.z -= (4.8 * superMult + Math.min(Math.abs(dyFromAnchor) * 0.16, 4.0)) * safeDt;
+    if (dyFromAnchor < -2 && climbFade > 0.01) {
+      const pumpRamp = smoothstep(0.08, 0.25, state.swingTime);
+      // Converts downward dip naturally into forward surge without warping the upward climb or rewarding rapid taps
+      state.vel.z -=
+        (4.8 * superMult + Math.min(Math.abs(dyFromAnchor) * 0.16, 4.0)) *
+        climbFade *
+        pumpRamp *
+        safeDt;
     }
 
     // Gentle upward arc assist near bottom of swing so players don't scrape the pavement unfairly
@@ -405,7 +445,7 @@ export function stepPlayerPhysics(
     state.pos.y += state.vel.y * safeDt;
     state.pos.z += state.vel.z * safeDt;
 
-    // Enforce taut pendulum rope constraint (position projection + radial velocity removal)
+    // Enforce taut pendulum rope constraint (position projection + exact radial/tangential decomposition)
     const rx = state.pos.x - state.anchorPos.x;
     const ry = state.pos.y - state.anchorPos.y;
     const rz = state.pos.z - state.anchorPos.z;
@@ -429,22 +469,19 @@ export function stepPlayerPhysics(
         state.vel.z -= vn * nz;
       }
 
-      // Tangential swing energy boost near vertical bottom
-      if (ny < -0.55) {
-        state.vel.z -= 3.2 * superMult * safeDt;
+      // Subtle tangential swing energy boost only while sweeping downward near vertical bottom
+      if (ny < -0.55 && climbFade > 0.01) {
+        state.vel.z -= 3.2 * superMult * climbFade * safeDt;
       }
-
     }
 
-    // Auto-release cleanly whenever swinging speed drops below 20 km/h
+    // Auto-release cleanly whenever swinging speed drops below 20 km/h (preserving exact velocity)
     const speedKmh = Math.abs(state.vel.z) * 3.6;
     if (state.swingTime > 0.25 && speedKmh < 20) {
       state.isSwinging = false;
       state.anchorId = null;
       state.anchorPos = null;
       state.coyoteTime = 0.08;
-      // Preserve natural momentum with no upward float or sudden speed jump
-      state.vel.y = Math.min(state.vel.y, 1.5);
     }
   } else {
     // Free-flight glide arc

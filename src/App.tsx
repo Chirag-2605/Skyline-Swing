@@ -1,10 +1,8 @@
 import { useEffect, useRef, useState } from 'react';
 import {
   AlertTriangle,
-  Crosshair,
   Eye,
   Flame,
-  Hand,
   Heart,
   Leaf,
   Moon,
@@ -12,7 +10,6 @@ import {
   Play,
   RotateCcw,
   Settings,
-  Smartphone,
   Sparkles,
   Sun,
   Sunset,
@@ -23,9 +20,7 @@ import {
 import { CoinIcon, PowerUpIcon, TitleLockup } from './components/GameIcons';
 import { SettingsPanel } from './components/SettingsPanel';
 import { GameEngine, loadSavedSettings } from './game/GameEngine';
-import { requestTiltPermission } from './game/tilt';
 import {
-  ControlMode,
   DEFAULT_SETTINGS,
   GameMode,
   GameSettings,
@@ -68,7 +63,6 @@ export default function App() {
   );
   const [hud, setHud] = useState<HudSnapshot>(INITIAL_HUD);
   const [settingsOpen, setSettingsOpen] = useState(false);
-  const [tiltNotice, setTiltNotice] = useState<string | null>(null);
 
   useEffect(() => {
     const container = mountRef.current;
@@ -122,40 +116,8 @@ export default function App() {
     handleSettingsChange({ ...settings, muted: !settings.muted });
   };
 
-  const handleSelectControlMode = async (mode: ControlMode) => {
-    if (mode === 'swipe') {
-      setTiltNotice(null);
-      handleSettingsChange({ ...settings, controlMode: 'swipe' });
-      return;
-    }
-
-    const perm = await requestTiltPermission();
-    if (perm === 'granted') {
-      setTiltNotice(null);
-      handleSettingsChange({ ...settings, controlMode: 'tilt' });
-    } else if (perm === 'denied') {
-      setTiltNotice('Motion permission denied — staying on Swipe.');
-      handleSettingsChange({ ...settings, controlMode: 'swipe' });
-    } else {
-      setTiltNotice('Tilt sensor is not available on this device.');
-      handleSettingsChange({ ...settings, controlMode: 'swipe' });
-    }
-  };
-
   const handleStartRun = () => {
-    if (settings.controlMode === 'tilt') {
-      void requestTiltPermission().then((perm) => {
-        if (perm !== 'granted') {
-          setTiltNotice('Motion permission denied — staying on Swipe.');
-          handleSettingsChange({ ...settings, controlMode: 'swipe' });
-        }
-      });
-    }
     engineRef.current?.startRun();
-  };
-
-  const handleCalibrateTilt = () => {
-    engineRef.current?.calibrateTilt(true);
   };
 
   const isTitle = hud.state === 'title';
@@ -177,38 +139,48 @@ export default function App() {
         aria-label="Skyline Swing 3D game canvas"
       />
 
-      {/* High-speed animated wind-rush streaks past 160-180+ km/h (zero backdrop-blur) */}
+      {/* High-speed animated wind-rush streaks past 160-180+ km/h (GPU-composited transform/opacity, zero backdrop-blur) */}
       {isPlaying && speedLineOpacity > 0.02 && (
-        <svg
-          className="speed-lines-overlay pointer-events-none fixed inset-0 w-full h-full z-10 transition-opacity duration-200"
+        <div
+          className="speed-lines-overlay pointer-events-none fixed inset-0 w-full h-full z-10 overflow-hidden transition-opacity duration-200"
           style={{ opacity: speedLineOpacity }}
-          viewBox="0 0 1440 900"
-          preserveAspectRatio="none"
           aria-hidden="true"
         >
-          <g className="wind-rush-layer" stroke="#e0f2fe" strokeLinecap="round" fill="none">
-            <line x1="0" y1="70" x2="290" y2="230" strokeWidth="2.5" opacity="0.65" />
-            <line x1="0" y1="210" x2="230" y2="305" strokeWidth="1.6" opacity="0.5" />
-            <line x1="0" y1="380" x2="215" y2="420" strokeWidth="2.8" opacity="0.7" />
-            <line x1="0" y1="540" x2="240" y2="495" strokeWidth="1.8" opacity="0.55" />
-            <line x1="0" y1="710" x2="275" y2="590" strokeWidth="2.4" opacity="0.65" />
-            <line x1="0" y1="845" x2="310" y2="665" strokeWidth="2.0" opacity="0.55" />
-
-            <line x1="1440" y1="75" x2="1150" y2="235" strokeWidth="2.6" opacity="0.65" />
-            <line x1="1440" y1="225" x2="1205" y2="310" strokeWidth="1.7" opacity="0.52" />
-            <line x1="1440" y1="395" x2="1220" y2="430" strokeWidth="2.9" opacity="0.72" />
-            <line x1="1440" y1="555" x2="1195" y2="500" strokeWidth="1.8" opacity="0.56" />
-            <line x1="1440" y1="720" x2="1165" y2="595" strokeWidth="2.4" opacity="0.65" />
-            <line x1="1440" y1="850" x2="1130" y2="670" strokeWidth="2.0" opacity="0.55" />
-
-            <line x1="260" y1="0" x2="430" y2="175" strokeWidth="2.0" opacity="0.5" />
-            <line x1="560" y1="0" x2="620" y2="135" strokeWidth="1.4" opacity="0.4" />
-            <line x1="890" y1="0" x2="825" y2="135" strokeWidth="1.5" opacity="0.42" />
-            <line x1="1180" y1="0" x2="1005" y2="175" strokeWidth="2.1" opacity="0.52" />
-            <line x1="340" y1="900" x2="480" y2="735" strokeWidth="1.8" opacity="0.46" />
-            <line x1="1100" y1="900" x2="960" y2="735" strokeWidth="1.8" opacity="0.46" />
-          </g>
-        </svg>
+          <svg
+            className="wind-rush-layer wind-rush-layer-a absolute inset-0 w-full h-full"
+            viewBox="0 0 1440 900"
+            preserveAspectRatio="none"
+          >
+            <g stroke="#e0f2fe" strokeLinecap="round" fill="none">
+              <line x1="0" y1="70" x2="290" y2="230" strokeWidth="2.5" opacity="0.65" />
+              <line x1="0" y1="380" x2="215" y2="420" strokeWidth="2.8" opacity="0.7" />
+              <line x1="0" y1="710" x2="275" y2="590" strokeWidth="2.4" opacity="0.65" />
+              <line x1="1440" y1="75" x2="1150" y2="235" strokeWidth="2.6" opacity="0.65" />
+              <line x1="1440" y1="395" x2="1220" y2="430" strokeWidth="2.9" opacity="0.72" />
+              <line x1="1440" y1="720" x2="1165" y2="595" strokeWidth="2.4" opacity="0.65" />
+              <line x1="260" y1="0" x2="430" y2="175" strokeWidth="2.0" opacity="0.5" />
+              <line x1="1180" y1="0" x2="1005" y2="175" strokeWidth="2.1" opacity="0.52" />
+              <line x1="340" y1="900" x2="480" y2="735" strokeWidth="1.8" opacity="0.46" />
+            </g>
+          </svg>
+          <svg
+            className="wind-rush-layer wind-rush-layer-b absolute inset-0 w-full h-full"
+            viewBox="0 0 1440 900"
+            preserveAspectRatio="none"
+          >
+            <g stroke="#e0f2fe" strokeLinecap="round" fill="none">
+              <line x1="0" y1="210" x2="230" y2="305" strokeWidth="1.6" opacity="0.5" />
+              <line x1="0" y1="540" x2="240" y2="495" strokeWidth="1.8" opacity="0.55" />
+              <line x1="0" y1="845" x2="310" y2="665" strokeWidth="2.0" opacity="0.55" />
+              <line x1="1440" y1="225" x2="1205" y2="310" strokeWidth="1.7" opacity="0.52" />
+              <line x1="1440" y1="555" x2="1195" y2="500" strokeWidth="1.8" opacity="0.56" />
+              <line x1="1440" y1="850" x2="1130" y2="670" strokeWidth="2.0" opacity="0.55" />
+              <line x1="560" y1="0" x2="620" y2="135" strokeWidth="1.4" opacity="0.4" />
+              <line x1="890" y1="0" x2="825" y2="135" strokeWidth="1.5" opacity="0.42" />
+              <line x1="1100" y1="900" x2="960" y2="735" strokeWidth="1.8" opacity="0.46" />
+            </g>
+          </svg>
+        </div>
       )}
 
       {/* Diegetic Anchor Lock-On Reticle during active play */}
@@ -431,42 +403,6 @@ export default function App() {
                 </div>
               </div>
 
-              {/* Symmetrical Swipe vs Tilt control toggle */}
-              <div
-                className="w-full [@media(max-height:500px)]:w-auto [@media(max-height:500px)]:flex [@media(max-height:500px)]:shrink-0 grid grid-cols-2 gap-1 p-1 rounded-xl shadow-lg"
-                style={{
-                  backgroundColor: 'rgba(15, 23, 42, 0.82)',
-                  border: '2px solid rgba(15, 23, 42, 0.95)',
-                }}
-                role="group"
-                aria-label="Steering controls"
-              >
-                <button
-                  type="button"
-                  onClick={() => void handleSelectControlMode('swipe')}
-                  className={`flex items-center justify-center gap-1 py-1.5 px-2 [@media(max-height:500px)]:px-2.5 rounded-lg text-[11px] font-display font-bold uppercase tracking-wide transition-all cursor-pointer whitespace-nowrap ${
-                    settings.controlMode === 'swipe'
-                      ? 'bg-sky-400 text-slate-950 shadow-[inset_0_-2px_0_rgba(12,74,110,0.45)]'
-                      : 'text-slate-300 hover:text-white'
-                  }`}
-                >
-                  <Hand className="w-3.5 h-3.5 shrink-0" />
-                  <span>Swipe</span>
-                </button>
-                <button
-                  type="button"
-                  onClick={() => void handleSelectControlMode('tilt')}
-                  className={`flex items-center justify-center gap-1 py-1.5 px-2 [@media(max-height:500px)]:px-2.5 rounded-lg text-[11px] font-display font-bold uppercase tracking-wide transition-all cursor-pointer whitespace-nowrap ${
-                    settings.controlMode === 'tilt'
-                      ? 'bg-cyan-300 text-slate-950 shadow-[inset_0_-2px_0_rgba(14,116,144,0.45)]'
-                      : 'text-slate-300 hover:text-white'
-                  }`}
-                >
-                  <Smartphone className="w-3.5 h-3.5 shrink-0" />
-                  <span>Tilt</span>
-                </button>
-              </div>
-
               {/* Clean 4-column Sky/Time icon dock */}
               <div
                 className="w-full [@media(max-height:500px)]:w-auto [@media(max-height:500px)]:flex gap-1 p-1 rounded-xl shadow-lg grid grid-cols-4"
@@ -502,20 +438,11 @@ export default function App() {
               </div>
             </div>
 
-            {tiltNotice && (
-              <div
-                className="pointer-events-auto text-[11px] font-semibold text-amber-200 hud-text-shadow text-center"
-                role="status"
-              >
-                {tiltNotice}
-              </div>
-            )}
-
             {/* Minimal touch hint right inside the bottom safe area */}
             <div className="pt-0.5 flex items-center justify-center gap-2 text-[11px] font-medium text-white/95 hud-text-shadow">
               <span>Hold to Swing</span>
               <span aria-hidden="true">·</span>
-              <span>{settings.controlMode === 'tilt' ? 'Tilt to Steer' : 'Drag to Steer'}</span>
+              <span>Drag to Steer</span>
               <span aria-hidden="true">·</span>
               <span>Release to Launch</span>
             </div>
@@ -569,26 +496,6 @@ export default function App() {
               </div>
 
               <div className="flex items-center gap-1.5 pointer-events-auto shrink-0">
-                {settings.controlMode === 'tilt' && (
-                  <button
-                    type="button"
-                    tabIndex={-1}
-                    onClick={(e) => {
-                      e.currentTarget.blur();
-                      handleCalibrateTilt();
-                    }}
-                    title="Recenter tilt angle"
-                    aria-label="Recenter tilt angle"
-                    className="w-9 h-9 sm:w-10 sm:h-10 flex items-center justify-center rounded-lg text-cyan-300 hover:bg-slate-800/90 active:scale-95 transition-colors cursor-pointer"
-                    style={{
-                      backgroundColor: 'rgba(15, 23, 42, 0.78)',
-                      border: '1px solid rgba(34, 211, 238, 0.45)',
-                    }}
-                  >
-                    <Crosshair className="w-4 h-4" />
-                  </button>
-                )}
-
                 <button
                   type="button"
                   tabIndex={-1}
@@ -931,9 +838,6 @@ export default function App() {
         <SettingsPanel
           settings={settings}
           onChange={handleSettingsChange}
-          onSelectControlMode={(mode) => void handleSelectControlMode(mode)}
-          onCalibrateTilt={handleCalibrateTilt}
-          tiltNotice={tiltNotice}
           onClose={() => setSettingsOpen(false)}
         />
       )}

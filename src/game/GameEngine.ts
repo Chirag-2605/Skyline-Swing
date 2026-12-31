@@ -20,7 +20,9 @@ import {
   attachWeb,
   calculateRunScore,
   checkObstacleSwept,
+  checkSphereSwept,
   clamp,
+  computeAdaptiveSubsteps,
   computeDayNightState,
   computeDifficulty,
   findBestAnchor,
@@ -31,20 +33,9 @@ import {
 } from './physics';
 import { CityTextures, createCityTextures } from './textures';
 import {
-  computeTiltSteer,
-  getCurrentScreenAngle,
-  getOrientedTiltAxes,
-  isTiltSupported,
-  smoothTiltOutput,
-  TiltAxes,
-  TiltOutput,
-  TiltSample,
-} from './tilt';
-import {
   ActivePowerUpHUD,
   AnchorData,
   ChunkData,
-  ControlMode,
   FloatingCallout,
   GameMode,
   GameSettings,
@@ -59,6 +50,18 @@ import {
   WORLD,
 } from './types';
 
+interface AnchorAnimRef {
+  id: number;
+  ring: THREE.Object3D | null;
+  core: THREE.Object3D | null;
+}
+
+interface PowerUpAnimRef {
+  mesh: THREE.Group;
+  ring1: THREE.Object3D | null;
+  ring2: THREE.Object3D | null;
+}
+
 interface ChunkVisuals {
   data: ChunkData;
   group: THREE.Group;
@@ -66,14 +69,22 @@ interface ChunkVisuals {
   obstacleMeshes: Map<number, THREE.Group>;
   coinMeshes: Map<number, THREE.Object3D>;
   powerUpMeshes: Map<number, THREE.Group>;
+  // Cached direct animation references (zero getObjectByName in hot loops)
+  anchorRefs?: AnchorAnimRef[];
+  powerUpRefs?: PowerUpAnimRef[];
+  coinList?: THREE.Object3D[];
+  droneRotors?: THREE.Object3D[];
+  wireSparks?: THREE.Object3D[];
 }
 
 interface ActiveMissile {
   id: number;
   pos: THREE.Vector3;
+  prevPos: THREE.Vector3;
   vel: THREE.Vector3;
   mesh: THREE.Group;
   markerMesh: THREE.Group;
+  plume: THREE.Object3D | null;
   life: number;
   alerted: boolean;
   nearMissed: boolean;
@@ -249,6 +260,15 @@ export class GameEngine {
   private sharedTrafficHousingGeo!: THREE.BoxGeometry;
   private sharedTrafficLensGeo!: THREE.CircleGeometry;
   private sharedBeaconGeo!: THREE.SphereGeometry;
+  private sharedUnitBoxGeo!: THREE.BoxGeometry;
+  private sharedUnitCyl10Geo!: THREE.CylinderGeometry;
+  private sharedUnitCyl6Geo!: THREE.CylinderGeometry;
+  private sharedUnitCone10Geo!: THREE.ConeGeometry;
+  private sharedMarkerOuterGeo!: THREE.RingGeometry;
+  private sharedMarkerInnerGeo!: THREE.RingGeometry;
+  private sharedMarkerOuterMat!: THREE.MeshBasicMaterial;
+  private sharedMarkerInnerMat!: THREE.MeshBasicMaterial;
+  private billboardMaterials: THREE.MeshStandardMaterial[] = [];
 
   // Pooled particle system
   private readonly MAX_PARTICLES = 160;
@@ -258,10 +278,12 @@ export class GameEngine {
 
   // World chunks
   private chunks = new Map<number, ChunkVisuals>();
+  private _anchorBuf: AnchorData[] = [];
   private rng = new SeededRng(1337);
   private genState: GeneratorState = createGeneratorState();
   private nextMissileId = 1;
   private missiles: ActiveMissile[] = [];
+  private missilePool: ActiveMissile[] = [];
   private missileSpawnTimer = 6.0;
 
   // Game state
@@ -305,13 +327,6 @@ export class GameEngine {
   private touchSteerX = 0;
   private touchSteerY = 0;
   private lastWebToggleTime = 0;
-  private tiltListening = false;
-  private tiltLastSample: TiltSample | null = null;
-  private tiltCalibration: TiltAxes | null = null;
-  private tiltRawTarget: TiltOutput = { steerX: 0, steerY: 0 };
-  private tiltSmoothed: TiltOutput = { steerX: 0, steerY: 0 };
-  private tiltBoundHandler: ((e: DeviceOrientationEvent) => void) | null = null;
-  private tiltOrientationHandler: (() => void) | null = null;
 
   // Camera smoothing
   private camPos = new THREE.Vector3(0, 19, 14);
@@ -321,6 +336,18 @@ export class GameEngine {
   private swingCamBlend = 0;
 
   // Loop & adaptive mobile quality management (visual only — never affects physics)
+  private readonly FIXED_DT = 1 / 60;
+  private readonly MAX_FRAME_DT = 0.1;
+  private physicsAccum = 0;
+  private prevTickPos = new THREE.Vector3(0, 22, 0);
+  private renderPos = new THREE.Vector3(0, 22, 0);
+  private prevTickRoll = 0;
+  private prevTickPitch = 0;
+  private renderRoll = 0;
+  private renderPitch = 0;
+  private renderTime = 0;
+  private airAnimPhase = 0;
+  private windAmtSmoothed = 0;
   private frameId = 0;
   private lastFrameTs = 0;
   private disposed = false;
@@ -557,6 +584,40 @@ export class GameEngine {
     this.sharedTrafficHousingGeo = markShared(new THREE.BoxGeometry(0.7, 1.85, 0.52));
     this.sharedTrafficLensGeo = markShared(new THREE.CircleGeometry(0.22, 8));
     this.sharedBeaconGeo = markShared(new THREE.SphereGeometry(0.45, 6, 6));
+    this.sharedUnitBoxGeo = markShared(new THREE.BoxGeometry(1, 1, 1));
+    this.sharedUnitCyl10Geo = markShared(new THREE.CylinderGeometry(1, 1, 1, 10));
+    this.sharedUnitCyl6Geo = markShared(new THREE.CylinderGeometry(0.12, 0.55, 18, 6));
+    this.sharedUnitCone10Geo = markShared(new THREE.ConeGeometry(2.15, 1.6, 10));
+    this.sharedMarkerOuterGeo = markShared(new THREE.RingGeometry(1.75, 2.08, 24));
+    this.sharedMarkerInnerGeo = markShared(new THREE.RingGeometry(0.5, 0.72, 20));
+    this.sharedMarkerOuterMat = markShared(
+      new THREE.MeshBasicMaterial({
+        color: 0xef4444,
+        side: THREE.DoubleSide,
+        transparent: true,
+        opacity: 0.85,
+        depthWrite: false,
+      }),
+    );
+    this.sharedMarkerInnerMat = markShared(
+      new THREE.MeshBasicMaterial({
+        color: 0xfca5a5,
+        side: THREE.DoubleSide,
+        transparent: true,
+        opacity: 0.9,
+        depthWrite: false,
+      }),
+    );
+    this.billboardMaterials = this.textures.billboards.map((bbTex) =>
+      markShared(
+        new THREE.MeshStandardMaterial({
+          map: bbTex,
+          color: 0xffffff,
+          roughness: 0.42,
+          metalness: 0.12,
+        }),
+      ),
+    );
 
     // Hero composite rig
     this.hero = createHeroModel();
@@ -1044,16 +1105,11 @@ export class GameEngine {
     const onPointerMove = (e: PointerEvent) => {
       if (this.gameState !== 'playing') return;
       if (e.pointerType === 'touch' && this.touchActive && e.pointerId === this.touchPointerId) {
-        if (this.settings.controlMode === 'swipe') {
-          const dx = e.clientX - this.touchStartX;
-          const dy = this.touchStartY - e.clientY;
-          const sens = this.settings.sensitivity;
-          this.touchSteerX = clamp((dx / 95) * sens, -1, 1);
-          this.touchSteerY = clamp((dy / 95) * sens, -1, 1);
-        } else {
-          this.touchSteerX = 0;
-          this.touchSteerY = 0;
-        }
+        const dx = e.clientX - this.touchStartX;
+        const dy = this.touchStartY - e.clientY;
+        const sens = this.settings.sensitivity;
+        this.touchSteerX = clamp((dx / 95) * sens, -1, 1);
+        this.touchSteerY = clamp((dy / 95) * sens, -1, 1);
         return;
       }
       if (this.mouseDown) {
@@ -1090,15 +1146,12 @@ export class GameEngine {
       this.touchActive = false;
       this.touchSteerX = 0;
       this.touchSteerY = 0;
-      this.tiltRawTarget = { steerX: 0, steerY: 0 };
-      this.tiltSmoothed = { steerX: 0, steerY: 0 };
     };
 
     const onVisibility = () => {
       this.isHidden = document.hidden;
       if (document.hidden) {
         clearHeld();
-        this.tiltCalibration = null;
         cancelAnimationFrame(this.frameId);
         window.clearTimeout(this.frameId);
         if (this.gameState === 'playing') {
@@ -1133,61 +1186,7 @@ export class GameEngine {
       window.removeEventListener('pointerup', onPointerUp);
       window.removeEventListener('pointercancel', onPointerUp);
       this.renderer.domElement.removeEventListener('contextmenu', onContextMenu);
-      this.detachTiltListener();
     });
-
-    this.syncTiltListener();
-  }
-
-  private syncTiltListener(): void {
-    if (this.disposed) return;
-    if (this.settings.controlMode !== 'tilt') {
-      this.detachTiltListener();
-      return;
-    }
-    if (this.tiltListening || !isTiltSupported()) return;
-
-    this.tiltBoundHandler = (e: DeviceOrientationEvent) => {
-      if (e.beta === null || e.gamma === null || !Number.isFinite(e.beta) || !Number.isFinite(e.gamma)) {
-        return;
-      }
-      const screenAngle = getCurrentScreenAngle();
-      const sample: TiltSample = {
-        beta: e.beta,
-        gamma: e.gamma,
-        screenAngle,
-      };
-      if (!this.tiltCalibration || (this.tiltLastSample && this.tiltLastSample.screenAngle !== screenAngle)) {
-        this.tiltCalibration = getOrientedTiltAxes(sample);
-      }
-      this.tiltLastSample = sample;
-      this.tiltRawTarget = computeTiltSteer(sample, this.tiltCalibration);
-    };
-
-    this.tiltOrientationHandler = () => {
-      // Auto-recalibrate on next sample after rotating between portrait and landscape
-      this.tiltCalibration = null;
-      this.tiltRawTarget = { steerX: 0, steerY: 0 };
-      this.tiltSmoothed = { steerX: 0, steerY: 0 };
-    };
-
-    window.addEventListener('deviceorientation', this.tiltBoundHandler);
-    window.addEventListener('orientationchange', this.tiltOrientationHandler);
-    this.tiltListening = true;
-  }
-
-  private detachTiltListener(): void {
-    if (this.tiltBoundHandler) {
-      window.removeEventListener('deviceorientation', this.tiltBoundHandler);
-      this.tiltBoundHandler = null;
-    }
-    if (this.tiltOrientationHandler) {
-      window.removeEventListener('orientationchange', this.tiltOrientationHandler);
-      this.tiltOrientationHandler = null;
-    }
-    this.tiltListening = false;
-    this.tiltRawTarget = { steerX: 0, steerY: 0 };
-    this.tiltSmoothed = { steerX: 0, steerY: 0 };
   }
 
   private updatePointerAim(clientX: number, clientY: number): void {
@@ -1208,10 +1207,7 @@ export class GameEngine {
     if (this.keys.has('KeyD') || this.keys.has('ArrowRight')) steerX += 1;
     if (this.keys.has('KeyW') || this.keys.has('ArrowUp')) steerY += 1;
     if (this.keys.has('KeyS') || this.keys.has('ArrowDown')) steerY -= 1;
-    if (this.settings.controlMode === 'tilt') {
-      steerX = clamp(steerX + this.tiltSmoothed.steerX, -1, 1);
-      steerY = clamp(steerY + this.tiltSmoothed.steerY, -1, 1);
-    } else if (this.touchActive) {
+    if (this.touchActive) {
       steerX = clamp(steerX + this.touchSteerX, -1, 1);
       steerY = clamp(steerY + this.touchSteerY, -1, 1);
     }
@@ -1220,13 +1216,26 @@ export class GameEngine {
   }
 
   private getAllAnchors(): AnchorData[] {
-    const list: AnchorData[] = [];
-    this.chunks.forEach((cv) => {
-      for (let i = 0; i < cv.data.anchors.length; i++) {
-        list.push(cv.data.anchors[i]);
+    const buf = this._anchorBuf ?? (this._anchorBuf = []);
+    buf.length = 0;
+    for (const cv of this.chunks.values()) {
+      const anchors = cv.data.anchors;
+      for (let i = 0; i < anchors.length; i++) {
+        buf.push(anchors[i]);
       }
-    });
-    return list;
+    }
+    return buf;
+  }
+
+  private findAnchorById(id: number | null): AnchorData | null {
+    if (id === null) return null;
+    for (const cv of this.chunks.values()) {
+      const anchors = cv.data.anchors;
+      for (let i = 0; i < anchors.length; i++) {
+        if (anchors[i].id === id) return anchors[i];
+      }
+    }
+    return null;
   }
 
   private tryAttachWeb(aimWorld: THREE.Vector3 | null): void {
@@ -1291,14 +1300,33 @@ export class GameEngine {
     this.chunks.clear();
   }
 
+  private recycleMissile(m: ActiveMissile): void {
+    this.scene.remove(m.mesh);
+    this.scene.remove(m.markerMesh);
+    if (!this.missilePool) {
+      disposeObjectResources(m.mesh);
+      disposeObjectResources(m.markerMesh);
+      return;
+    }
+    m.mesh.visible = false;
+    m.markerMesh.visible = false;
+    this.missilePool.push(m);
+  }
+
   private clearMissiles(): void {
     for (const m of this.missiles) {
-      this.scene.remove(m.mesh);
-      this.scene.remove(m.markerMesh);
+      this.recycleMissile(m);
+    }
+    this.missiles = [];
+  }
+
+  private disposePooledMissiles(): void {
+    if (!this.missilePool) return;
+    for (const m of this.missilePool) {
       disposeObjectResources(m.mesh);
       disposeObjectResources(m.markerMesh);
     }
-    this.missiles = [];
+    this.missilePool = [];
   }
 
   private resetWorld(isTitleAutopilot: boolean): void {
@@ -1308,6 +1336,15 @@ export class GameEngine {
     this.rng = new SeededRng(isTitleAutopilot ? 4242 : Date.now() & 0xffffff);
     this.genState = createGeneratorState();
     this.player = this.createInitialPlayer();
+    this.physicsAccum = 0;
+    this.prevTickPos.set(this.player.pos.x, this.player.pos.y, this.player.pos.z);
+    this.renderPos.set(this.player.pos.x, this.player.pos.y, this.player.pos.z);
+    this.prevTickRoll = this.player.rollAngle;
+    this.prevTickPitch = this.player.pitchAngle;
+    this.renderRoll = this.player.rollAngle;
+    this.renderPitch = this.player.pitchAngle;
+    this.airAnimPhase = 0;
+    this.windAmtSmoothed = 0;
     this.lives = WORLD.MAX_LIVES;
     this.invulnTimer = 0;
     this.coinsCollected = 0;
@@ -1359,6 +1396,11 @@ export class GameEngine {
     const obstacleMeshes = new Map<number, THREE.Group>();
     const coinMeshes = new Map<number, THREE.Object3D>();
     const powerUpMeshes = new Map<number, THREE.Group>();
+    const anchorRefs: AnchorAnimRef[] = [];
+    const powerUpRefs: PowerUpAnimRef[] = [];
+    const coinList: THREE.Object3D[] = [];
+    const droneRotors: THREE.Object3D[] = [];
+    const wireSparks: THREE.Object3D[] = [];
 
     // Road deck + sidewalks (shared geometry & material)
     const roadMesh = new THREE.Mesh(this.sharedRoadGeo, this.roadMat);
@@ -1405,17 +1447,19 @@ export class GameEngine {
       group.add(red, yel, grn);
     }
 
-    // Buildings with composite rooftop details (penthouses, water towers, spires, billboards)
+    // Buildings with composite rooftop details using shared unit geometries & cached materials
     for (const b of data.buildings) {
       const bMat = this.buildingMaterials[b.styleIndex % this.buildingMaterials.length];
-      const box = new THREE.Mesh(new THREE.BoxGeometry(b.width, b.height, b.depth), bMat);
+      const box = new THREE.Mesh(this.sharedUnitBoxGeo, bMat);
+      box.scale.set(b.width, b.height, b.depth);
       box.position.set(b.x, b.height * 0.5, b.z);
       box.castShadow = false;
       box.receiveShadow = true;
       group.add(box);
 
       // Rooftop parapet trim
-      const cap = new THREE.Mesh(new THREE.BoxGeometry(b.width + 0.6, 1.2, b.depth + 0.6), this.roofMat);
+      const cap = new THREE.Mesh(this.sharedUnitBoxGeo, this.roofMat);
+      cap.scale.set(b.width + 0.6, 1.2, b.depth + 0.6);
       cap.position.set(b.x, b.height + 0.4, b.z);
       group.add(cap);
 
@@ -1423,22 +1467,24 @@ export class GameEngine {
         const phW = b.width * 0.5;
         const phD = b.depth * 0.48;
         const phH = 4.2;
-        const ph = new THREE.Mesh(new THREE.BoxGeometry(phW, phH, phD), this.roofMat);
+        const ph = new THREE.Mesh(this.sharedUnitBoxGeo, this.roofMat);
+        ph.scale.set(phW, phH, phD);
         ph.position.set(b.x, b.height + phH * 0.5 + 0.6, b.z);
         group.add(ph);
       }
 
       if (b.hasWaterTower) {
-        const tank = new THREE.Mesh(new THREE.CylinderGeometry(1.9, 1.9, 3.4, 10), this.darkTrimMat);
+        const tank = new THREE.Mesh(this.sharedUnitCyl10Geo, this.darkTrimMat);
+        tank.scale.set(1.9, 3.4, 1.9);
         tank.position.set(b.x - b.side * (b.width * 0.2), b.height + 4.2, b.z + 2.5);
         group.add(tank);
-        const cone = new THREE.Mesh(new THREE.ConeGeometry(2.15, 1.6, 10), this.roofMat);
+        const cone = new THREE.Mesh(this.sharedUnitCone10Geo, this.roofMat);
         cone.position.set(b.x - b.side * (b.width * 0.2), b.height + 6.6, b.z + 2.5);
         group.add(cone);
       }
 
       if (b.hasSpire) {
-        const spire = new THREE.Mesh(new THREE.CylinderGeometry(0.12, 0.55, 18, 6), this.darkTrimMat);
+        const spire = new THREE.Mesh(this.sharedUnitCyl6Geo, this.darkTrimMat);
         spire.position.set(b.x, b.height + 9.5, b.z);
         group.add(spire);
         const beacon = new THREE.Mesh(this.sharedBeaconGeo, this.beaconMat);
@@ -1446,36 +1492,44 @@ export class GameEngine {
         group.add(beacon);
       }
 
-      if (b.hasBillboard) {
-        const bbTex = this.textures.billboards[Math.abs(Math.round(b.z + b.billboardY)) % this.textures.billboards.length];
-        const bb = new THREE.Mesh(
-          new THREE.BoxGeometry(0.65, 5.4, 11.8),
-          new THREE.MeshStandardMaterial({
-            map: bbTex,
-            color: 0xffffff,
-            roughness: 0.42,
-            metalness: 0.12,
-          }),
-        );
+      if (b.hasBillboard && this.billboardMaterials.length > 0) {
+        const bbMat =
+          this.billboardMaterials[
+            Math.abs(Math.round(b.z + b.billboardY)) % this.billboardMaterials.length
+          ];
+        const bb = new THREE.Mesh(this.sharedUnitBoxGeo, bbMat);
+        bb.scale.set(0.65, 5.4, 11.8);
         bb.position.set(b.x - b.side * (b.width * 0.5 + 0.45), b.billboardY, b.z);
         group.add(bb);
       }
     }
 
-    // Anchors
+    // Anchors (cache ring & core references once on spawn)
     for (const a of data.anchors) {
       const mesh = createAnchorMesh(a.kind, a.side, a.pos.x, this.hazardMat);
       mesh.position.set(a.pos.x, a.pos.y, a.pos.z);
       group.add(mesh);
       anchorMeshes.set(a.id, mesh);
+      anchorRefs.push({
+        id: a.id,
+        ring: mesh.getObjectByName('anchorRing') ?? null,
+        core: mesh.getObjectByName('anchorCore') ?? null,
+      });
     }
 
-    // Obstacles (with vintage retro marquee & boulevard sign textures)
+    // Obstacles (with vintage retro marquee & boulevard sign textures; cache animated parts)
     for (const o of data.obstacles) {
       const vTex = this.textures.vintageSigns[o.id % this.textures.vintageSigns.length];
       const mesh = createObstacleMesh(o, this.hazardMat, vTex, this.textures.gantrySign);
       group.add(mesh);
       obstacleMeshes.set(o.id, mesh);
+      if (o.kind === 'drone' || o.kind === 'wire') {
+        for (let ci = 0; ci < mesh.children.length; ci++) {
+          const child = mesh.children[ci];
+          if (child.name === 'droneRotor') droneRotors.push(child);
+          else if (child.name === 'wireSpark') wireSparks.push(child);
+        }
+      }
     }
 
     // Coins
@@ -1484,14 +1538,20 @@ export class GameEngine {
       mesh.position.set(c.pos.x, c.pos.y, c.pos.z);
       group.add(mesh);
       coinMeshes.set(c.id, mesh);
+      coinList.push(mesh);
     }
 
-    // Power-ups
+    // Power-ups (cache ring references once on spawn)
     for (const p of data.powerUps) {
       const mesh = createPowerUpMesh(p.type);
       mesh.position.set(p.pos.x, p.pos.y, p.pos.z);
       group.add(mesh);
       powerUpMeshes.set(p.id, mesh);
+      powerUpRefs.push({
+        mesh,
+        ring1: mesh.getObjectByName('puRing') ?? null,
+        ring2: mesh.getObjectByName('puRing2') ?? null,
+      });
     }
 
     this.scene.add(group);
@@ -1502,6 +1562,11 @@ export class GameEngine {
       obstacleMeshes,
       coinMeshes,
       powerUpMeshes,
+      anchorRefs,
+      powerUpRefs,
+      coinList,
+      droneRotors,
+      wireSparks,
     });
   }
 
@@ -1521,51 +1586,58 @@ export class GameEngine {
   }
 
   private spawnMissile(): void {
-    const mesh = createMissileMesh();
     const startX = clamp(this.player.pos.x + (Math.random() - 0.5) * 14, -12, 12);
     const startY = clamp(this.player.pos.y + (Math.random() - 0.5) * 6, 8, 28);
     const startZ = this.player.pos.z + 68;
-    mesh.position.set(startX, startY, startZ);
-    this.scene.add(mesh);
 
-    // 3D red target ring sitting in the player's Z plane where the missile will cross
-    const markerMesh = new THREE.Group();
-    const outerRing = new THREE.Mesh(
-      new THREE.RingGeometry(1.75, 2.08, 24),
-      new THREE.MeshBasicMaterial({
-        color: 0xef4444,
-        side: THREE.DoubleSide,
-        transparent: true,
-        opacity: 0.85,
-        depthWrite: false,
-      }),
-    );
-    const innerRing = new THREE.Mesh(
-      new THREE.RingGeometry(0.5, 0.72, 20),
-      new THREE.MeshBasicMaterial({
-        color: 0xfca5a5,
-        side: THREE.DoubleSide,
-        transparent: true,
-        opacity: 0.9,
-        depthWrite: false,
-      }),
-    );
-    markerMesh.add(outerRing);
-    markerMesh.add(innerRing);
-    markerMesh.position.set(startX, startY, this.player.pos.z);
-    this.scene.add(markerMesh);
+    let m = this.missilePool?.pop();
+    if (!m) {
+      const mesh = createMissileMesh();
+      const markerMesh = new THREE.Group();
+      const outerRing = new THREE.Mesh(
+        this.sharedMarkerOuterGeo,
+        this.sharedMarkerOuterMat,
+      );
+      const innerRing = new THREE.Mesh(
+        this.sharedMarkerInnerGeo,
+        this.sharedMarkerInnerMat,
+      );
+      markerMesh.add(outerRing);
+      markerMesh.add(innerRing);
+      m = {
+        id: 0,
+        pos: new THREE.Vector3(),
+        prevPos: new THREE.Vector3(),
+        vel: new THREE.Vector3(),
+        mesh,
+        markerMesh,
+        plume: mesh.getObjectByName('missilePlume') ?? null,
+        life: 10,
+        alerted: false,
+        nearMissed: false,
+        smokeTimer: 0,
+      };
+    }
 
-    this.missiles.push({
-      id: this.nextMissileId++,
-      pos: new THREE.Vector3(startX, startY, startZ),
-      vel: new THREE.Vector3(0, 0, -(this.player.forwardSpeed + 18)),
-      mesh,
-      markerMesh,
-      life: 10,
-      alerted: false,
-      nearMissed: false,
-      smokeTimer: 0,
-    });
+    m.id = this.nextMissileId++;
+    m.pos.set(startX, startY, startZ);
+    m.prevPos.set(startX, startY, startZ);
+    m.vel.set(0, 0, -(this.player.forwardSpeed + 18));
+    m.life = 10;
+    m.alerted = false;
+    m.nearMissed = false;
+    m.smokeTimer = 0;
+
+    m.mesh.position.set(startX, startY, startZ);
+    m.mesh.visible = true;
+    m.markerMesh.position.set(startX, startY, this.player.pos.z);
+    m.markerMesh.rotation.z = 0;
+    m.markerMesh.scale.setScalar(1);
+    m.markerMesh.visible = true;
+
+    this.scene.add(m.mesh);
+    this.scene.add(m.markerMesh);
+    this.missiles.push(m);
     this.sound.playMissileAlert();
   }
 
@@ -1627,7 +1699,7 @@ export class GameEngine {
     if (this.gameState === 'gameover') return;
     this.gameState = 'gameover';
     document.body.dataset.state = 'gameover';
-    this.sound.stopMusic();
+    this.sound.stopMusic(true);
     this.sound.updateWind(0, false, false);
     this.sound.playGameOver();
 
@@ -1649,7 +1721,61 @@ export class GameEngine {
   }
 
   private updateSimulation(rawDt: number): void {
-    const dt = clamp(rawDt, 0, 0.05);
+    const frameDt = clamp(rawDt, 0, this.MAX_FRAME_DT);
+    if (frameDt <= 0) return;
+
+    const isActiveSim = this.gameState === 'title' || this.gameState === 'playing';
+    if (isActiveSim && this.hitstopTimer <= 0) {
+      this.renderTime += frameDt;
+    }
+
+    // Accumulate real time into deterministic fixed-step simulation ticks
+    // so physics, momentum arcs, and collision timing stay consistent across frame rates.
+    this.physicsAccum = Math.min(this.physicsAccum + frameDt, this.MAX_FRAME_DT);
+    while (this.physicsAccum >= this.FIXED_DT) {
+      this.prevTickPos.set(this.player.pos.x, this.player.pos.y, this.player.pos.z);
+      this.prevTickRoll = this.player.rollAngle;
+      this.prevTickPitch = this.player.pitchAngle;
+      this.stepSimulationTick(this.FIXED_DT);
+      this.physicsAccum -= this.FIXED_DT;
+    }
+
+    // Interpolate rendered pose between the last two fixed physics ticks so high-speed
+    // motion stays completely continuous across 60/90/120 Hz and variable mobile frame pacing.
+    if (isActiveSim && this.hitstopTimer <= 0) {
+      const alpha = clamp(this.physicsAccum / this.FIXED_DT, 0, 1);
+      this.renderPos.set(
+        this.prevTickPos.x + (this.player.pos.x - this.prevTickPos.x) * alpha,
+        this.prevTickPos.y + (this.player.pos.y - this.prevTickPos.y) * alpha,
+        this.prevTickPos.z + (this.player.pos.z - this.prevTickPos.z) * alpha,
+      );
+      this.renderRoll = this.prevTickRoll + (this.player.rollAngle - this.prevTickRoll) * alpha;
+      this.renderPitch = this.prevTickPitch + (this.player.pitchAngle - this.prevTickPitch) * alpha;
+    } else {
+      this.prevTickPos.set(this.player.pos.x, this.player.pos.y, this.player.pos.z);
+      this.renderPos.set(this.player.pos.x, this.player.pos.y, this.player.pos.z);
+      this.prevTickRoll = this.player.rollAngle;
+      this.prevTickPitch = this.player.pitchAngle;
+      this.renderRoll = this.player.rollAngle;
+      this.renderPitch = this.player.pitchAngle;
+    }
+
+    // Visual-only updates run smoothly once per display frame
+    if (this.gameState === 'title') {
+      this.animateWorldProps(frameDt);
+    } else if (this.gameState === 'playing' && this.hitstopTimer <= 0) {
+      const slowMo = this.activePowerUps.has('slowmo');
+      this.animateWorldProps(frameDt * (slowMo ? 0.52 : 1.0));
+    }
+
+    if (this.gameState !== 'paused') {
+      this.updateParticles(frameDt);
+    }
+    this.syncHeroVisuals(frameDt);
+    this.updateCamera(frameDt);
+  }
+
+  private stepSimulationTick(dt: number): void {
     this.elapsedTime += dt;
 
     if (this.calloutTimer > 0) {
@@ -1657,22 +1783,16 @@ export class GameEngine {
       if (this.calloutTimer <= 0) this.callout = null;
     }
 
-    if (this.settings.controlMode === 'tilt') {
-      this.tiltSmoothed = smoothTiltOutput(this.tiltSmoothed, this.tiltRawTarget, dt);
-    }
-
     // Decay camera shake in real time (even during hitstop)
     this.shakeTrauma = Math.max(0, this.shakeTrauma - dt * 1.9);
 
     if (this.gameState === 'paused' || this.gameState === 'gameover') {
-      this.updateParticles(dt);
       return;
     }
 
     // Brief sim-level hitstop on heavy impacts
     if (this.hitstopTimer > 0) {
       this.hitstopTimer -= dt;
-      this.updateParticles(dt);
       return;
     }
 
@@ -1718,59 +1838,75 @@ export class GameEngine {
       const diff = computeDifficulty(dist, isChill);
       const steer = this.getSteerInput();
 
-      const wasSwingingBefore = this.player.isSwinging;
-      _prevPlayerPos.x = this.player.pos.x;
-      _prevPlayerPos.y = this.player.pos.y;
-      _prevPlayerPos.z = this.player.pos.z;
-      stepPlayerPhysics(this.player, steer, simDt, diff.targetForwardSpeed, {
-        superSwing: this.activePowerUps.has('superswing'),
-        speedBoost: this.activePowerUps.has('speed'),
-        openingAssist: !isChill && this.runTime < 3.5,
-        chillRestOnGround: isChill,
-      });
-      if (wasSwingingBefore && !this.player.isSwinging) {
-        this.sound.playWebRelease(false);
-      }
+      // Adaptive substepping keeps displacement bounded past 180, 200, 250+ km/h
+      const maxMissileSpeed = this.missiles.length > 0 ? this.player.forwardSpeed + 22 : 0;
+      const maxClosingSpeed = Math.max(
+        this.player.forwardSpeed,
+        Math.hypot(this.player.vel.x, this.player.vel.y, this.player.vel.z),
+        maxMissileSpeed,
+        diff.targetForwardSpeed,
+      );
+      const substeps = computeAdaptiveSubsteps(maxClosingSpeed, simDt, 1.15, 6);
+      const subSimDt = simDt / substeps;
+      const subRealDt = dt / substeps;
 
-      // Check street landing / impact
-      if (isChill) {
-        if (this.player.isGrounded || (!this.player.isSwinging && this.player.pos.y <= WORLD.FLOOR_Y + 0.04)) {
-          this.player.pos.y = WORLD.FLOOR_Y;
-          this.player.isGrounded = true;
-          this.player.vel.x = 0;
-          this.player.vel.y = 0;
-          this.player.vel.z = 0;
-          this.player.forwardSpeed = 0;
-          this.combo = 0;
-          this.comboTimer = 0;
+      for (let s = 0; s < substeps; s++) {
+        if (this.gameState !== 'playing') break;
+        const wasSwingingBefore = this.player.isSwinging;
+        _prevPlayerPos.x = this.player.pos.x;
+        _prevPlayerPos.y = this.player.pos.y;
+        _prevPlayerPos.z = this.player.pos.z;
+
+        stepPlayerPhysics(this.player, steer, subSimDt, diff.targetForwardSpeed, {
+          superSwing: this.activePowerUps.has('superswing'),
+          speedBoost: this.activePowerUps.has('speed'),
+          openingAssist: !isChill && this.runTime < 3.5,
+          chillRestOnGround: isChill,
+        });
+        if (wasSwingingBefore && !this.player.isSwinging) {
+          this.sound.playWebRelease(false);
         }
-      } else if (this.player.pos.y <= WORLD.MIN_Y) {
-        if (this.player.isFalling) {
-          this.player.pos.y = Math.max(this.player.pos.y, WORLD.FLOOR_Y);
-          this.fallTimer += dt;
-          if (this.fallTimer > 0.32) {
+
+        // Check street landing / impact
+        if (isChill) {
+          if (this.player.isGrounded || (!this.player.isSwinging && this.player.pos.y <= WORLD.FLOOR_Y + 0.04)) {
+            this.player.pos.y = WORLD.FLOOR_Y;
+            this.player.isGrounded = true;
+            this.player.vel.x = 0;
+            this.player.vel.y = 0;
+            this.player.vel.z = 0;
+            this.player.forwardSpeed = 0;
+            this.combo = 0;
+            this.comboTimer = 0;
+          }
+        } else if (this.player.pos.y <= WORLD.MIN_Y) {
+          if (this.player.isFalling) {
+            this.player.pos.y = Math.max(this.player.pos.y, WORLD.FLOOR_Y);
+            this.fallTimer += subRealDt;
+            if (this.fallTimer > 0.32) {
+              this.triggerGameOver();
+            }
+          } else if (this.runTime > 2.2) {
+            this.handleObstacleCollision('Hit the street');
+            this.player.pos.y = Math.max(this.player.pos.y, WORLD.FLOOR_Y);
+          } else {
+            // Gentle safety bounce in opening 2 seconds
+            this.player.pos.y = Math.max(this.player.pos.y, WORLD.MIN_Y + 0.5);
+            this.player.vel.y = 11.5;
+          }
+        } else if (this.player.isFalling) {
+          this.fallTimer += subRealDt;
+          if (this.fallTimer > 1.65) {
             this.triggerGameOver();
           }
-        } else if (this.runTime > 2.2) {
-          this.handleObstacleCollision('Hit the street');
-          this.player.pos.y = Math.max(this.player.pos.y, WORLD.FLOOR_Y);
-        } else {
-          // Gentle safety bounce in opening 2 seconds
-          this.player.pos.y = Math.max(this.player.pos.y, WORLD.MIN_Y + 0.5);
-          this.player.vel.y = 11.5;
         }
-      } else if (this.player.isFalling) {
-        this.fallTimer += dt;
-        if (this.fallTimer > 1.65) {
-          this.triggerGameOver();
-        }
-      }
 
-      // Check world collisions, near-misses, coins, and power-ups
-      if (!this.player.isFalling && !this.player.isGrounded) {
-        this.updateEntitiesAndCollisions(simDt, dt, diff.movingDroneSpeed, worldScale);
-        if (!isChill) {
-          this.updateMissiles(dt * worldScale, diff);
+        // Check world collisions, near-misses, coins, and power-ups on every substep
+        if (!this.player.isFalling && !this.player.isGrounded) {
+          this.updateEntitiesAndCollisions(subSimDt, subRealDt, diff.movingDroneSpeed, worldScale);
+          if (!isChill) {
+            this.updateMissiles(subRealDt * worldScale, diff);
+          }
         }
       }
 
@@ -1783,17 +1919,13 @@ export class GameEngine {
       this.sound.updateWind(speedRatio, true, this.player.isSwinging);
     }
 
-    // Track lock-on anchor ahead
+    // Track lock-on anchor ahead (zero allocation)
     const steer = this.getSteerInput();
     this.currentLockedAnchor = this.player.isSwinging
-      ? this.getAllAnchors().find((a) => a.id === this.player.anchorId) || null
+      ? this.findAnchorById(this.player.anchorId)
       : findBestAnchor(this.player.pos, this.player.vel, this.getAllAnchors(), steer.steerX);
 
     this.manageChunks();
-    this.animateWorldProps(dt * worldScale);
-    this.updateParticles(dt);
-    this.syncHeroVisuals(dt);
-    this.updateCamera(dt);
   }
 
   private runAutopilot(dt: number): void {
@@ -1817,7 +1949,6 @@ export class GameEngine {
     if (this.player.pos.y < 9) {
       this.player.vel.y = Math.max(this.player.vel.y, 10);
     }
-    this.animateWorldProps(dt);
   }
 
   private updateEntitiesAndCollisions(
@@ -1828,25 +1959,37 @@ export class GameEngine {
   ): void {
     const magnetOn = this.activePowerUps.has('magnet');
     const speedBoost = this.activePowerUps.has('speed');
+    const coinProx = getCoinProximityParams(magnetOn, this.player.isSwinging);
+    const sweepMinZ = Math.min(_prevPlayerPos.z, this.player.pos.z) - 14;
+    const sweepMaxZ = Math.max(_prevPlayerPos.z, this.player.pos.z) + 14;
+    const coinRangeZ = coinProx.pullRadius + 6;
+    const minEntityZ = sweepMinZ - coinRangeZ;
+    const maxEntityZ = sweepMaxZ + coinRangeZ;
 
-    this.chunks.forEach((cv) => {
-      // Animate & check obstacles using swept player & moving-obstacle motion
-      const sweepMinZ = Math.min(_prevPlayerPos.z, this.player.pos.z) - 14;
-      const sweepMaxZ = Math.max(_prevPlayerPos.z, this.player.pos.z) + 14;
-      for (const obs of cv.data.obstacles) {
-        const prevObsX = obs.center.x;
-        if (obs.moving && obs.baseX !== undefined && obs.moveAmp && obs.moveFreq) {
-          obs.center.x =
-            obs.baseX +
-            Math.sin(this.elapsedTime * obs.moveFreq * (droneSpeed / 4.2) + (obs.movePhase || 0)) *
-              obs.moveAmp;
-          const m = cv.obstacleMeshes.get(obs.id);
-          if (m) m.position.x = obs.center.x;
-        }
+    for (const cv of this.chunks.values()) {
+      // Chunk Z-interval broadphase skip (data.zEnd <= data.zStart because world runs toward -Z)
+      const chunkMinZ = Math.min(cv.data.zStart, cv.data.zEnd) - 14;
+      const chunkMaxZ = Math.max(cv.data.zStart, cv.data.zEnd) + 14;
+      const overlapsSweep = chunkMaxZ >= sweepMinZ && chunkMinZ <= sweepMaxZ;
+      const overlapsEntities = chunkMaxZ >= minEntityZ && chunkMinZ <= maxEntityZ;
+      if (!overlapsEntities) continue;
 
-        // Skip obstacles outside the player's swept Z interval
-        if (obs.center.z < sweepMinZ || obs.center.z > sweepMaxZ) continue;
-        if (obs.hit) continue;
+      if (overlapsSweep) {
+        // Animate & check obstacles using swept player & moving-obstacle motion
+        for (const obs of cv.data.obstacles) {
+          const prevObsX = obs.center.x;
+          if (obs.moving && obs.baseX !== undefined && obs.moveAmp && obs.moveFreq) {
+            obs.center.x =
+              obs.baseX +
+              Math.sin(this.elapsedTime * obs.moveFreq * (droneSpeed / 4.2) + (obs.movePhase || 0)) *
+                obs.moveAmp;
+            const m = cv.obstacleMeshes.get(obs.id);
+            if (m) m.position.x = obs.center.x;
+          }
+
+          // Skip obstacles outside the player's swept Z interval
+          if (obs.center.z < sweepMinZ || obs.center.z > sweepMaxZ) continue;
+          if (obs.hit) continue;
 
         const res = checkObstacleSwept(
           _prevPlayerPos,
@@ -1855,54 +1998,54 @@ export class GameEngine {
           obs,
           prevObsX,
         );
-        if (res === 'hit') {
-          obs.hit = true;
-          if (speedBoost) {
-            // Speed boost lets you smash straight through hazards with sparks!
-            _v1.set(obs.center.x, obs.center.y, obs.center.z);
-            this.spawnBurst(_v1, 0xf59e0b, 18, 13, 0.55, 1.15);
-            this.shakeTrauma = Math.max(this.shakeTrauma, 0.35);
+          if (res === 'hit') {
+            obs.hit = true;
+            if (speedBoost) {
+              // Speed boost lets you smash straight through hazards with sparks!
+              _v1.set(obs.center.x, obs.center.y, obs.center.z);
+              this.spawnBurst(_v1, 0xf59e0b, 18, 13, 0.55, 1.15);
+              this.shakeTrauma = Math.max(this.shakeTrauma, 0.35);
+              this.sound.playNearMiss();
+              this.nearMissBonus += 150;
+              const om = cv.obstacleMeshes.get(obs.id);
+              if (om) om.visible = false;
+            } else {
+              this.handleObstacleCollision(`Collided with ${obs.kind}`);
+            }
+          } else if (res === 'near-miss') {
+            obs.nearMissed = true;
+            this.nearMisses += 1;
+            this.combo += 1;
+            this.comboTimer = 4.2;
+            const bonus = 150 + Math.min(this.combo, 6) * 50;
+            this.nearMissBonus += bonus;
             this.sound.playNearMiss();
-            this.nearMissBonus += 150;
-            const om = cv.obstacleMeshes.get(obs.id);
-            if (om) om.visible = false;
-          } else {
-            this.handleObstacleCollision(`Collided with ${obs.kind}`);
+            this.showCallout('Near Miss', `+${bonus}`, 'emerald');
           }
-        } else if (res === 'near-miss') {
-          obs.nearMissed = true;
-          this.nearMisses += 1;
-          this.combo += 1;
-          this.comboTimer = 4.2;
-          const bonus = 150 + Math.min(this.combo, 6) * 50;
-          this.nearMissBonus += bonus;
-          this.sound.playNearMiss();
-          this.showCallout('Near Miss', `+${bonus}`, 'emerald');
-        }
 
-        // Reward cleanly threading the center aperture of a giant-hole portal wall
-        if (
-          !obs.hit &&
-          !obs.threaded &&
-          obs.portalHole &&
-          this.player.pos.z < obs.center.z - obs.halfExtents.z &&
-          Math.abs(this.player.pos.x - obs.center.x) < obs.portalHole.halfW + 0.6 &&
-          Math.abs(this.player.pos.y - obs.center.y) < obs.portalHole.halfH + 0.6
-        ) {
-          obs.threaded = true;
-          this.combo += 1;
-          this.comboTimer = 4.5;
-          this.nearMissBonus += 200;
-          this.sound.playPowerUp();
-          this.camFov = Math.min(82, this.camFov + 3.5);
-          _v1.set(obs.center.x, obs.center.y, obs.center.z);
-          this.spawnBurst(_v1, 0x22d3ee, 18, 12, 0.55, 0.95);
-          this.showCallout('Threaded!', '+200', 'cyan');
+          // Reward cleanly threading the center aperture of a giant-hole portal wall
+          if (
+            !obs.hit &&
+            !obs.threaded &&
+            obs.portalHole &&
+            this.player.pos.z < obs.center.z - obs.halfExtents.z &&
+            Math.abs(this.player.pos.x - obs.center.x) < obs.portalHole.halfW + 0.6 &&
+            Math.abs(this.player.pos.y - obs.center.y) < obs.portalHole.halfH + 0.6
+          ) {
+            obs.threaded = true;
+            this.combo += 1;
+            this.comboTimer = 4.5;
+            this.nearMissBonus += 200;
+            this.sound.playPowerUp();
+            this.camFov = Math.min(82, this.camFov + 3.5);
+            _v1.set(obs.center.x, obs.center.y, obs.center.z);
+            this.spawnBurst(_v1, 0x22d3ee, 18, 12, 0.55, 0.95);
+            this.showCallout('Threaded!', '+200', 'cyan');
+          }
         }
       }
 
       // Coins (proximity pull even without magnet; huge pull range with magnet)
-      const coinProx = getCoinProximityParams(magnetOn, this.player.isSwinging);
       for (const coin of cv.data.coins) {
         if (coin.collected) continue;
         let dist = vecDist(this.player.pos, coin.pos);
@@ -1953,7 +2096,7 @@ export class GameEngine {
           this.showCallout(meta.label, undefined, 'cyan');
         }
       }
-    });
+    }
     void simDt;
     void worldScale;
   }
@@ -1971,6 +2114,10 @@ export class GameEngine {
       const m = this.missiles[i];
       m.life -= dt;
 
+      if (m.prevPos) {
+        m.prevPos.copy(m.pos);
+      }
+
       // Homing steering while still behind the player
       if (m.pos.z > this.player.pos.z + 6) {
         const steerRate = 2.6 * dt;
@@ -1981,8 +2128,8 @@ export class GameEngine {
       m.pos.z -= speed * dt;
       m.mesh.position.copy(m.pos);
 
-      // Animate exhaust plume flicker
-      const plume = m.mesh.getObjectByName('missilePlume');
+      // Animate exhaust plume flicker using cached direct reference
+      const plume = m.plume ?? m.mesh.getObjectByName('missilePlume');
       if (plume) {
         const f = 0.8 + Math.random() * 0.45;
         plume.scale.set(f, f * 1.1, f);
@@ -2009,17 +2156,16 @@ export class GameEngine {
         m.markerMesh.visible = false;
       }
 
-      // Collision check
-      const dist = Math.hypot(
-        m.pos.x - this.player.pos.x,
-        m.pos.y - this.player.pos.y,
-        m.pos.z - this.player.pos.z,
+      // Exact swept sphere collision check prevents high-speed missile tunneling
+      const hit = checkSphereSwept(
+        _prevPlayerPos,
+        this.player.pos,
+        m.prevPos ?? m.pos,
+        m.pos,
+        1.95,
       );
-      if (dist < 1.95) {
-        this.scene.remove(m.mesh);
-        this.scene.remove(m.markerMesh);
-        disposeObjectResources(m.mesh);
-        disposeObjectResources(m.markerMesh);
+      if (hit) {
+        this.recycleMissile(m);
         this.missiles.splice(i, 1);
         if (this.activePowerUps.has('speed')) {
           this.showCallout('Missile Deflected', '+250', 'gold');
@@ -2031,6 +2177,12 @@ export class GameEngine {
         continue;
       }
 
+      const dist = Math.hypot(
+        m.pos.x - this.player.pos.x,
+        m.pos.y - this.player.pos.y,
+        m.pos.z - this.player.pos.z,
+      );
+
       // Near miss reward as missile streaks past player
       if (!m.nearMissed && m.pos.z < this.player.pos.z - 2 && dist < 7.5) {
         m.nearMissed = true;
@@ -2041,10 +2193,7 @@ export class GameEngine {
       }
 
       if (m.life <= 0 || m.pos.z < this.player.pos.z - 90) {
-        this.scene.remove(m.mesh);
-        this.scene.remove(m.markerMesh);
-        disposeObjectResources(m.mesh);
-        disposeObjectResources(m.markerMesh);
+        this.recycleMissile(m);
         this.missiles.splice(i, 1);
       }
     }
@@ -2126,7 +2275,7 @@ export class GameEngine {
     this.lampPoolMat.opacity = clamp(dn.eveningFactor * 0.42 + dn.nightFactor * 0.9, 0, 0.92);
 
     // Cycle avenue traffic lights (green -> yellow -> red) and brighten at night
-    const tCycle = this.elapsedTime % 7.5;
+    const tCycle = this.renderTime % 7.5;
     const isGreen = tCycle < 3.8;
     const isYellow = tCycle >= 3.8 && tCycle < 4.9;
     const isRed = tCycle >= 4.9;
@@ -2137,11 +2286,15 @@ export class GameEngine {
   }
 
   private animateWorldProps(dt: number): void {
-    // Keep sky dome & distant skyline & sunlight tracking player seamlessly
-    this.skyDome.position.set(this.player.pos.x, 0, this.player.pos.z);
-    this.distantSkyline.position.z = Math.floor(this.player.pos.z / 36) * 36;
-    this.sunLight.position.set(this.player.pos.x + 55, 88, this.player.pos.z + 35);
-    this.sunLight.target.position.set(this.player.pos.x, 12, this.player.pos.z - 20);
+    const rx = this.renderPos.x;
+    const ry = this.renderPos.y;
+    const rz = this.renderPos.z;
+
+    // Keep sky dome & distant skyline & sunlight tracking interpolated hero position seamlessly
+    this.skyDome.position.set(rx, 0, rz);
+    this.distantSkyline.position.z = Math.floor(rz / 36) * 36;
+    this.sunLight.position.set(rx + 55, 88, rz + 35);
+    this.sunLight.target.position.set(rx, 12, rz - 20);
     this.sunLight.target.updateMatrixWorld();
 
     // Update clouds independently in world space: drift naturally, fade out behind, fade in from horizon ahead
@@ -2151,10 +2304,10 @@ export class GameEngine {
       c.z += c.driftZ * dt;
       if (Math.abs(c.x) > 165) c.driftX = -c.driftX;
 
-      const distAhead = this.player.pos.z - c.z;
+      const distAhead = rz - c.z;
       if (distAhead < -85 || distAhead > 520) {
         // Recycle far ahead on the horizon with opacity 0 so new clouds fade in gently
-        c.z = this.player.pos.z - 400 - Math.random() * 95;
+        c.z = rz - 400 - Math.random() * 95;
         c.x = (i % 2 === 0 ? -1 : 1) * (18 + Math.random() * 115);
         c.y = 76 + Math.random() * 36;
         c.mat.opacity = 0;
@@ -2166,10 +2319,12 @@ export class GameEngine {
       c.group.position.set(c.x, c.y, c.z);
     }
 
-    // Animate 3D rushing wind streaks past 158 km/h, ramping dramatically past 170-180+ km/h
+    // Animate 3D rushing wind streaks past 158 km/h anchored smoothly to interpolated hero pos
     const speedKmh = this.player.forwardSpeed * 3.6;
-    const windAmt = this.gameState === 'playing' ? clamp((speedKmh - 156) / 36, 0, 1) : 0;
-    this.windStreakMat.opacity = windAmt * 0.46;
+    const targetWind = this.gameState === 'playing' ? clamp((speedKmh - 156) / 36, 0, 1) : 0;
+    this.windAmtSmoothed += (targetWind - this.windAmtSmoothed) * (1 - Math.exp(-8 * dt));
+    const windAmt = this.windAmtSmoothed;
+    this.windStreakMat.opacity = windAmt * 0.42;
     for (let i = 0; i < this.windStreaks.length; i++) {
       const ws = this.windStreaks[i];
       if (windAmt <= 0.02) {
@@ -2179,12 +2334,12 @@ export class GameEngine {
       ws.mesh.visible = true;
       ws.zOffset += (48 + windAmt * 55) * ws.speedMult * dt;
       if (ws.zOffset > 14) {
-        ws.zOffset = -46 - (i % 5) * 3.8;
+        ws.zOffset = ((ws.zOffset - 14) % 48) - 46 - (i % 5) * 3.8;
       }
       ws.mesh.position.set(
-        this.player.pos.x + ws.ox,
-        Math.max(2.2, this.player.pos.y + ws.oy),
-        this.player.pos.z + ws.zOffset,
+        rx + ws.ox,
+        Math.max(2.2, ry + ws.oy),
+        rz + ws.zOffset,
       );
       ws.mesh.scale.set(1, 1, ws.len * (0.75 + windAmt * 0.95));
     }
@@ -2196,8 +2351,8 @@ export class GameEngine {
       const c = this.carData[i];
       c.zOffset = (c.zOffset + c.speed * c.dir * dt + 360) % 360;
       const worldSeedZ = -c.zOffset;
-      const relZ = (((worldSeedZ - this.player.pos.z) + 280) % 360 + 360) % 360 - 280;
-      const cz = this.player.pos.z + relZ;
+      const relZ = (((worldSeedZ - rz) + 280) % 360 + 360) % 360 - 280;
+      const cz = rz + relZ;
       _v1.set(c.x, 0.72, cz);
       _quat.identity();
       _scale.set(1, 1, 1);
@@ -2218,45 +2373,62 @@ export class GameEngine {
     this.carHeadlightsMesh.instanceMatrix.needsUpdate = true;
     this.carTaillightsMesh.instanceMatrix.needsUpdate = true;
 
-    // Spin coins, power-ups, drone rotors, and highlight locked anchor beacon
-    this.chunks.forEach((cv) => {
-      cv.coinMeshes.forEach((cm) => {
-        if (cm.visible) cm.rotation.y += dt * 3.1;
-      });
-      cv.powerUpMeshes.forEach((pm) => {
-        if (!pm.visible) return;
-        pm.rotation.y += dt * 1.9;
-        const r1 = pm.getObjectByName('puRing');
-        const r2 = pm.getObjectByName('puRing2');
-        if (r1) r1.rotation.x += dt * 2.8;
-        if (r2) r2.rotation.y -= dt * 2.6;
-      });
-      cv.obstacleMeshes.forEach((om) => {
-        om.children.forEach((child) => {
-          if (child.name === 'droneRotor') child.rotation.y += dt * 22;
-          else if (child.name === 'wireSpark') child.rotation.z += dt * 7;
-        });
-      });
-      cv.anchorMeshes.forEach((am, id) => {
-        const isLocked = this.currentLockedAnchor?.id === id;
-        const ring = am.getObjectByName('anchorRing');
-        const core = am.getObjectByName('anchorCore');
-        if (ring) {
-          ring.rotation.z += dt * (isLocked ? 5.2 : 1.4);
-          const s = isLocked ? 1.42 : 0.92;
-          ring.scale.setScalar(s);
+    // Spin coins, power-ups, drone rotors, wire sparks, and locked anchor using cached refs (zero getObjectByName / closures)
+    const lockedId = this.currentLockedAnchor?.id ?? -1;
+    for (const cv of this.chunks.values()) {
+      const coins = cv.coinList;
+      if (coins) {
+        for (let i = 0; i < coins.length; i++) {
+          const cm = coins[i];
+          if (cm.visible) cm.rotation.y += dt * 3.1;
         }
-        if (core) {
-          core.rotation.y += dt * (isLocked ? 4.0 : 1.2);
-          core.scale.setScalar(isLocked ? 1.35 : 0.95);
+      }
+      const pus = cv.powerUpRefs;
+      if (pus) {
+        for (let i = 0; i < pus.length; i++) {
+          const pr = pus[i];
+          if (!pr.mesh.visible) continue;
+          pr.mesh.rotation.y += dt * 1.9;
+          if (pr.ring1) pr.ring1.rotation.x += dt * 2.8;
+          if (pr.ring2) pr.ring2.rotation.y -= dt * 2.6;
         }
-      });
-    });
+      }
+      const rotors = cv.droneRotors;
+      if (rotors) {
+        for (let i = 0; i < rotors.length; i++) {
+          rotors[i].rotation.y += dt * 22;
+        }
+      }
+      const sparks = cv.wireSparks;
+      if (sparks) {
+        for (let i = 0; i < sparks.length; i++) {
+          sparks[i].rotation.z += dt * 7;
+        }
+      }
+      const anchors = cv.anchorRefs;
+      if (anchors) {
+        for (let i = 0; i < anchors.length; i++) {
+          const ar = anchors[i];
+          const isLocked = ar.id === lockedId;
+          if (ar.ring) {
+            ar.ring.rotation.z += dt * (isLocked ? 5.2 : 1.4);
+            ar.ring.scale.setScalar(isLocked ? 1.42 : 0.92);
+          }
+          if (ar.core) {
+            ar.core.rotation.y += dt * (isLocked ? 4.0 : 1.2);
+            ar.core.scale.setScalar(isLocked ? 1.35 : 0.95);
+          }
+        }
+      }
+    }
   }
 
   private syncHeroVisuals(dt: number): void {
     const p = this.player;
-    this.hero.root.position.set(p.pos.x, p.pos.y, p.pos.z);
+    const rx = this.renderPos.x;
+    const ry = this.renderPos.y;
+    const rz = this.renderPos.z;
+    this.hero.root.position.set(rx, ry, rz);
 
     // Hide hero body in 1st-person POV to keep view completely unobstructed; subtle blink during hit i-frames
     const isFirstPerson = this.settings.perspective === 'first-person' && this.gameState === 'playing';
@@ -2278,11 +2450,11 @@ export class GameEngine {
         ? -0.36 - clamp(p.vel.y * 0.02, -0.3, 0.35)
         : clamp(-0.55 - clamp(-p.vel.y, -4, 16) * 0.032, -1.08, -0.32);
       const freeFallWobble =
-        !p.isSwinging && p.vel.y < -2 ? Math.sin(this.elapsedTime * 7.5) * 0.06 : 0;
-      const targetPitch = targetLean + p.pitchAngle * 0.4;
+        !p.isSwinging && p.vel.y < -2 ? Math.sin(this.renderTime * 7.5) * 0.06 : 0;
+      const targetPitch = targetLean + this.renderPitch * 0.4;
       this.hero.body.rotation.x += (targetPitch - this.hero.body.rotation.x) * blend;
       this.hero.body.rotation.y += (freeFallWobble * 1.4 - this.hero.body.rotation.y) * blend;
-      this.hero.body.rotation.z += (p.rollAngle + freeFallWobble - this.hero.body.rotation.z) * blend;
+      this.hero.body.rotation.z += (this.renderRoll + freeFallWobble - this.hero.body.rotation.z) * blend;
     }
 
     // Articulated limb poses: extended arm on swing, calm standing on road, dynamic skydiver/free-fall limbs in mid-air
@@ -2315,10 +2487,11 @@ export class GameEngine {
       this.hero.leftLegPivot.rotation.z += (-0.06 - this.hero.leftLegPivot.rotation.z) * blend;
       this.hero.rightLegPivot.rotation.z += (0.06 - this.hero.rightLegPivot.rotation.z) * blend;
     } else {
-      // Expressive mid-air & free-fall animation: blends smoothly from heroic launch/apex into skydiver windmilling fall
+      // Expressive mid-air & free-fall animation using continuous phase accumulator (zero phase-jump at high speed)
       const fallFactor = clamp((-p.vel.y - 0.8) / 13, 0, 1);
       const windFreq = 8.5 + fallFactor * 5.5 + clamp((p.forwardSpeed - 24) * 0.14, 0, 3.5);
-      const t = this.elapsedTime * windFreq;
+      this.airAnimPhase = (this.airAnimPhase + windFreq * dt) % (Math.PI * 200);
+      const t = this.airAnimPhase;
 
       // Arms sweep back on apex rise, then splay wide and windmill/flail against rushing air when falling!
       const lArmX =
@@ -2364,12 +2537,12 @@ export class GameEngine {
       this.hero.speedAura.rotation.y += dt * 9;
     }
 
-    // Update soft radial contact shadow on street below hero
-    const heightScale = clamp(1 - p.pos.y * 0.015, 0.4, 1.3);
-    this.contactShadow.position.set(p.pos.x, 0.04, p.pos.z);
+    // Update soft radial contact shadow on street below interpolated hero position
+    const heightScale = clamp(1 - ry * 0.015, 0.4, 1.3);
+    this.contactShadow.position.set(rx, 0.04, rz);
     this.contactShadow.scale.setScalar(heightScale);
     (this.contactShadow.material as THREE.MeshBasicMaterial).opacity = clamp(
-      0.58 - p.pos.y * 0.014,
+      0.58 - ry * 0.014,
       0.1,
       0.58,
     );
@@ -2401,7 +2574,7 @@ export class GameEngine {
         this.webMesh.scale.set(thickness, drawnLen, thickness);
 
         // Subtle secondary gossamer strand offset by a tiny sway for natural organic braid look
-        const jitter = Math.sin(this.elapsedTime * 22 + len * 0.4) * 0.035;
+        const jitter = Math.sin(this.renderTime * 22 + len * 0.4) * 0.035;
         this.webGlowMesh.position.set(
           _v1.x + jitter,
           _v1.y + 0.025,
@@ -2460,41 +2633,46 @@ export class GameEngine {
       this.camera.updateProjectionMatrix();
     }
 
+    const rx = this.renderPos.x;
+    const ry = this.renderPos.y;
+    const rz = this.renderPos.z;
+    const rRoll = this.renderRoll;
+
     if (this.gameState === 'title') {
       // Sweeping heroic canyon camera framing the live web-swinger (tighter sway on narrow mobile screens)
       const swayAmp = aspect < 0.8 ? 2.2 : 4.2;
-      const sway = Math.sin(this.elapsedTime * 0.45) * swayAmp;
+      const sway = Math.sin(this.renderTime * 0.45) * swayAmp;
       _v1.set(
-        p.pos.x * 0.55 + sway,
-        p.pos.y + 4.8 + portraitPullback * 0.2,
-        p.pos.z + 13.5 + portraitPullback,
+        rx * 0.55 + sway,
+        ry + 4.8 + portraitPullback * 0.2,
+        rz + 13.5 + portraitPullback,
       );
-      _v2.set(p.pos.x * 0.4, p.pos.y + 1.5, p.pos.z - 22);
+      _v2.set(rx * 0.4, ry + 1.5, rz - 22);
       this.camPos.lerp(_v1, 1 - Math.exp(-4.5 * dt));
       this.camLook.lerp(_v2, 1 - Math.exp(-5.5 * dt));
-      this.camRoll += (p.rollAngle * 0.35 - this.camRoll) * damp;
+      this.camRoll += (rRoll * 0.35 - this.camRoll) * damp;
     } else if (isFP) {
       // First-person POV right behind character's eyes with thrilling swing tilt
-      _v1.set(p.pos.x, p.pos.y + 0.72, p.pos.z - 0.15);
+      _v1.set(rx, ry + 0.72, rz - 0.15);
       _v2.set(
-        p.pos.x + p.vel.x * 0.32,
-        p.pos.y + 0.55 + p.vel.y * 0.14,
-        p.pos.z - 26,
+        rx + p.vel.x * 0.32,
+        ry + 0.55 + p.vel.y * 0.14,
+        rz - 26,
       );
       this.camPos.copy(_v1);
       this.camLook.lerp(_v2, 1 - Math.exp(-14 * dt));
-      this.camRoll += (p.rollAngle * 0.78 - this.camRoll) * damp;
+      this.camRoll += (rRoll * 0.78 - this.camRoll) * damp;
     } else {
       // Dynamic Third-Person POV chase camera with smooth swing height transition
       _v1.set(
-        p.pos.x * 0.88 - p.vel.x * 0.07,
-        p.pos.y + 3.6 + this.swingCamBlend * 0.85 + portraitPullback * 0.22,
-        p.pos.z + 10.6 + speedRatio * 1.4 + portraitPullback,
+        rx * 0.88 - p.vel.x * 0.07,
+        ry + 3.6 + this.swingCamBlend * 0.85 + portraitPullback * 0.22,
+        rz + 10.6 + speedRatio * 1.4 + portraitPullback,
       );
-      _v2.set(p.pos.x * 0.92 + p.vel.x * 0.12, p.pos.y + 1.1, p.pos.z - 24);
+      _v2.set(rx * 0.92 + p.vel.x * 0.12, ry + 1.1, rz - 24);
       this.camPos.lerp(_v1, 1 - Math.exp(-7.5 * dt));
       this.camLook.lerp(_v2, 1 - Math.exp(-9.5 * dt));
-      this.camRoll += (p.rollAngle * 0.45 - this.camRoll) * damp;
+      this.camRoll += (rRoll * 0.45 - this.camRoll) * damp;
     }
 
     // Hard clamp camera height so neither dives nor shakes ever dip below the road
@@ -2654,8 +2832,8 @@ export class GameEngine {
   private getEffectivePixelRatio(): number {
     if (this.isSoftwareGl) return 1;
     const dpr = window.devicePixelRatio || 1;
-    if (this.qualityTier === 'low') return Math.min(dpr, 1.25);
-    if (this.qualityTier === 'balanced') return Math.min(dpr, 1.5);
+    if (this.qualityTier === 'low') return Math.min(dpr, 1.0);
+    if (this.qualityTier === 'balanced') return Math.min(dpr, 1.35);
     return Math.min(dpr, 2);
   }
 
@@ -2663,7 +2841,8 @@ export class GameEngine {
     if (this.qualityTier === tier) return;
     this.qualityTier = tier;
     this.renderer.setPixelRatio(this.getEffectivePixelRatio());
-    const useShadows = !this.isSoftwareGl && tier !== 'low';
+    // Disable expensive real-time shadow pass on balanced & low tiers to stabilize mobile frame times
+    const useShadows = !this.isSoftwareGl && tier === 'high';
     this.renderer.shadowMap.enabled = useShadows;
     this.sunLight.castShadow = useShadows;
   }
@@ -2673,10 +2852,10 @@ export class GameEngine {
     const instFps = Math.min(120, 1 / rawDt);
     this.smoothedFps += (instFps - this.smoothedFps) * 0.08;
 
-    if (this.smoothedFps < 44) {
+    if (this.smoothedFps < 48) {
       this.lowFpsTimer += rawDt;
       this.highFpsTimer = 0;
-      if (this.lowFpsTimer > 1.8) {
+      if (this.lowFpsTimer > 1.1) {
         this.lowFpsTimer = 0;
         if (this.qualityTier === 'high') this.applyQualityTier('balanced');
         else if (this.qualityTier === 'balanced') this.applyQualityTier('low');
@@ -2732,13 +2911,9 @@ export class GameEngine {
   // Public API for React UI shell
   public startRun(): void {
     this.sound.unlock();
-    this.sound.startMusic();
+    this.sound.startMusic(true);
     this.gameState = 'playing';
     this.resetWorld(false);
-    if (this.settings.controlMode === 'tilt') {
-      this.syncTiltListener();
-      this.calibrateTilt(false);
-    }
     document.body.dataset.state = 'playing';
     if (document.activeElement instanceof HTMLElement) {
       document.activeElement.blur();
@@ -2762,17 +2937,13 @@ export class GameEngine {
     this.sound.unlock();
     this.sound.startMusic();
     this.gameState = 'playing';
-    if (this.settings.controlMode === 'tilt') {
-      this.syncTiltListener();
-      this.calibrateTilt(false);
-    }
     document.body.dataset.state = 'playing';
     this.lastFrameTs = performance.now();
     this.pushHud(true);
   }
 
   public returnToTitle(): void {
-    this.sound.stopMusic();
+    this.sound.stopMusic(true);
     this.sound.updateWind(0, false, false);
     this.resetWorld(true);
     this.gameState = 'title';
@@ -2780,38 +2951,10 @@ export class GameEngine {
     this.pushHud(true);
   }
 
-  public calibrateTilt(showFeedback = true): boolean {
-    this.tiltRawTarget = { steerX: 0, steerY: 0 };
-    this.tiltSmoothed = { steerX: 0, steerY: 0 };
-    if (this.tiltLastSample) {
-      this.tiltCalibration = getOrientedTiltAxes(this.tiltLastSample);
-      if (showFeedback && this.gameState === 'playing') {
-        this.showCallout('Tilt Centered', undefined, 'cyan');
-        this.pushHud(true);
-      }
-      return true;
-    }
-    this.tiltCalibration = null;
-    if (showFeedback && this.gameState === 'playing') {
-      this.showCallout('Hold Steady...', undefined, 'cyan');
-      this.pushHud(true);
-    }
-    return false;
-  }
-
   public updateSettings(next: GameSettings): void {
     const timeChanged = next.timeOfDay !== this.settings.timeOfDay;
-    const controlChanged = next.controlMode !== this.settings.controlMode;
     this.settings = { ...next };
     this.sound.applySettings(this.settings);
-    if (controlChanged) {
-      this.touchSteerX = 0;
-      this.touchSteerY = 0;
-      if (this.settings.controlMode === 'tilt') {
-        this.tiltCalibration = null;
-      }
-      this.syncTiltListener();
-    }
     if (timeChanged) {
       if (this.settings.timeOfDay === 'day') this.dayCyclePhase = 0.08;
       else if (this.settings.timeOfDay === 'evening') this.dayCyclePhase = 0.34;
@@ -2851,11 +2994,11 @@ export class GameEngine {
     cancelAnimationFrame(this.frameId);
     window.clearTimeout(this.frameId);
     this.resizeObserver?.disconnect();
-    this.detachTiltListener();
     this.boundCleanup.forEach((fn) => fn());
     this.sound.dispose();
     this.clearChunks();
     this.clearMissiles();
+    this.disposePooledMissiles();
     this.currentLockedAnchor = null;
     disposeObjectResources(this.scene);
     this.sunLight?.dispose();
@@ -2875,9 +3018,16 @@ export class GameEngine {
       this.sharedTrafficHousingGeo,
       this.sharedTrafficLensGeo,
       this.sharedBeaconGeo,
+      this.sharedUnitBoxGeo,
+      this.sharedUnitCyl10Geo,
+      this.sharedUnitCyl6Geo,
+      this.sharedUnitCone10Geo,
+      this.sharedMarkerOuterGeo,
+      this.sharedMarkerInnerGeo,
     ].forEach((g) => g?.dispose());
     [
       ...this.buildingMaterials,
+      ...(this.billboardMaterials ?? []),
       this.lampBulbMat,
       this.lampPoolMat,
       this.trafficRedMat,
@@ -2888,6 +3038,8 @@ export class GameEngine {
       this.hazardMat,
       this.roadMat,
       this.beaconMat,
+      this.sharedMarkerOuterMat,
+      this.sharedMarkerInnerMat,
     ].forEach((m) => m?.dispose());
     this.textures.dispose();
     this.renderer.renderLists?.dispose();
@@ -2904,16 +3056,11 @@ export function loadSavedSettings(defaults: GameSettings): GameSettings {
     if (!raw) return { ...defaults };
     const parsed = JSON.parse(raw) as Partial<GameSettings>;
     const validModes: GameMode[] = ['classic', 'chill'];
-    const validControlModes: ControlMode[] = ['swipe', 'tilt'];
     const validTimes: TimeOfDayMode[] = ['auto', 'day', 'evening', 'night'];
     return {
       perspective:
         parsed.perspective === 'first-person' ? 'first-person' : 'third-person',
       mode: parsed.mode && validModes.includes(parsed.mode) ? parsed.mode : defaults.mode,
-      controlMode:
-        parsed.controlMode && validControlModes.includes(parsed.controlMode)
-          ? parsed.controlMode
-          : defaults.controlMode,
       timeOfDay:
         parsed.timeOfDay && validTimes.includes(parsed.timeOfDay)
           ? parsed.timeOfDay
