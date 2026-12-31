@@ -40,34 +40,42 @@ jobs:
       - name: Sync Capacitor
         run: npx cap sync android
 
-      - name: Set minimum Android SDK
+      - name: Set Android SDK versions
         run: |
           python3 - <<'PY'
           from pathlib import Path
-          import re
+
           path = Path("android/variables.gradle")
-          text = path.read_text()
-          lines = text.splitlines()
-          matches = [i for i, line in enumerate(lines) if line.strip().startswith("minSdkVersion") and "=" in line]
-          if len(matches) != 1:
-              raise SystemExit("Could not uniquely locate minSdkVersion in android/variables.gradle")
-          index = matches[0]
-          indent = lines[index][:len(lines[index]) - len(lines[index].lstrip())]
-          lines[index] = indent + "minSdkVersion = 24"
+          lines = path.read_text().splitlines()
+          updates = {"minSdkVersion": 24, "targetSdkVersion": 36}
+
+          for key, value in updates.items():
+              matches = [
+                  i for i, line in enumerate(lines)
+                  if line.strip().startswith(key) and "=" in line
+              ]
+              if len(matches) != 1:
+                  raise SystemExit(
+                      f"Could not uniquely locate {key} in android/variables.gradle"
+                  )
+              index = matches[0]
+              indent = lines[index][:len(lines[index]) - len(lines[index].lstrip())]
+              lines[index] = f"{indent}{key} = {value}"
+
           path.write_text("\n".join(lines) + "\n")
-          print("Set minSdkVersion to 24")
+          print("Set minSdkVersion to 24 and targetSdkVersion to 36")
           PY
 
       - name: Prepare Android signing
         env:
-          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
-          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
-          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
-          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
-          KEYSTORE_FILE: ${{ github.workspace }}/android/keystore/skyline-swing-upload.jks
-          KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
-          KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
-          KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+          ANDROID_KEYSTORE_BASE64: \${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: \${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: \${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: \${{ secrets.ANDROID_KEY_PASSWORD }}
+          KEYSTORE_FILE: \${{ github.workspace }}/android/keystore/skyline-swing-upload.jks
+          KEYSTORE_PASSWORD: \${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          KEY_ALIAS: \${{ secrets.ANDROID_KEY_ALIAS }}
+          KEY_PASSWORD: \${{ secrets.ANDROID_KEY_PASSWORD }}
         run: |
           test -n "$ANDROID_KEYSTORE_BASE64" || (echo "Missing ANDROID_KEYSTORE_BASE64 secret" && exit 1)
           mkdir -p android/keystore
@@ -100,10 +108,10 @@ jobs:
       - name: Build signed AAB
         working-directory: android
         env:
-          KEYSTORE_FILE: ${{ github.workspace }}/android/keystore/skyline-swing-upload.jks
-          KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
-          KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
-          KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+          KEYSTORE_FILE: \${{ github.workspace }}/android/keystore/skyline-swing-upload.jks
+          KEYSTORE_PASSWORD: \${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          KEY_ALIAS: \${{ secrets.ANDROID_KEY_ALIAS }}
+          KEY_PASSWORD: \${{ secrets.ANDROID_KEY_PASSWORD }}
         run: ./gradlew bundleRelease --no-daemon
 
       - name: Upload AAB
