@@ -40,6 +40,55 @@ jobs:
       - name: Sync Capacitor
         run: npx cap sync android
 
+      - name: Apply Android app icons and splash
+        run: |
+          if ! command -v convert >/dev/null 2>&1; then
+            sudo apt-get update -qq && sudo apt-get install -y -qq imagemagick
+          fi
+          RES="android/app/src/main/res"
+          ICON="public/icon.png"
+          COVER="public/cover.jpg"
+
+          # Legacy & round launcher icons across all Android densities
+          declare -A LEGACY_SIZES=( [mdpi]=48 [hdpi]=72 [xhdpi]=96 [xxhdpi]=144 [xxxhdpi]=192 )
+          for dpi in "${!LEGACY_SIZES[@]}"; do
+            sz="${LEGACY_SIZES[$dpi]}"
+            dir="$RES/mipmap-$dpi"
+            mkdir -p "$dir"
+            convert "$ICON" -resize "${sz}x${sz}^" -gravity center -extent "${sz}x${sz}" -strip "$dir/ic_launcher.png"
+            convert "$dir/ic_launcher.png" \
+              \( -size "${sz}x${sz}" xc:none -fill white -draw "circle $((sz/2)),$((sz/2)) $((sz/2)),0" \) \
+              -compose DstIn -composite -strip "$dir/ic_launcher_round.png"
+          done
+
+          # Adaptive icon foregrounds (keep key art inside central 72% safe zone)
+          declare -A FG_SIZES=( [mdpi]=108 [hdpi]=162 [xhdpi]=216 [xxhdpi]=324 [xxxhdpi]=432 )
+          for dpi in "${!FG_SIZES[@]}"; do
+            sz="${FG_SIZES[$dpi]}"
+            dir="$RES/mipmap-$dpi"
+            mkdir -p "$dir"
+            convert "$ICON" -resize "${sz}x${sz}^" -gravity center -extent "${sz}x${sz}" -strip "$dir/ic_launcher_foreground.png"
+          done
+
+          # Matching sky-blue adaptive background color
+          mkdir -p "$RES/values"
+          if [ -f "$RES/values/ic_launcher_background.xml" ]; then
+            sed -i 's/#[0-9A-Fa-f]\{6\}/#1e4c8a/g' "$RES/values/ic_launcher_background.xml"
+          fi
+
+          # Branded splash / cover image for launch screen (square icon for default/portrait, wide cover for landscape)
+          mkdir -p "$RES/drawable"
+          convert "$ICON" -resize 1200x1200^ -gravity center -extent 1200x1200 -quality 90 -strip "$RES/drawable/splash.png"
+          for d in drawable-port-mdpi drawable-port-hdpi drawable-port-xhdpi drawable-port-xxhdpi drawable-port-xxxhdpi; do
+            [ -d "$RES/$d" ] && cp "$RES/drawable/splash.png" "$RES/$d/splash.png"
+          done
+          for d in drawable-land-mdpi drawable-land-hdpi drawable-land-xhdpi drawable-land-xxhdpi drawable-land-xxxhdpi; do
+            if [ -d "$RES/$d" ]; then
+              convert "$COVER" -resize 1280x720^ -gravity center -extent 1280x720 -quality 90 -strip "$RES/$d/splash.png"
+            fi
+          done
+          echo "Applied Skyline Swing Android launcher icons and splash cover."
+
       - name: Set Android SDK and app version
         run: |
           python3 - <<'PY'

@@ -1,0 +1,32 @@
+{
+  "id": "/",
+  "name": "Skyline Swing",
+  "short_name": "Skyline",
+  "description": "A fast-paced 3D web-swinging endless runner through a golden-hour metropolis with pendulum physics, drones, chasing missiles, and power-ups.",
+  "start_url": "/",
+  "scope": "/",
+  "display": "fullscreen",
+  "orientation": "any",
+  "theme_color": "#1e4c8a",
+  "background_color": "#1e3a5f",
+  "icons": [
+    {
+      "src": "/pwa-192x192.png",
+      "sizes": "192x192",
+      "type": "image/png",
+      "purpose": "any"
+    },
+    {
+      "src": "/pwa-512x512.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "any"
+    },
+    {
+      "src": "/pwa-maskable-512x512.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "maskable"
+    }
+  ]
+}
